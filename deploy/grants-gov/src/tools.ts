@@ -892,7 +892,7 @@ async function searchInside(db: Database, args: Row, one: {id: number | null; nu
   if (args.offset > 0) {
     throw new ToolError(`offset must be 0 with ${one.number === null ? "opportunity_id" : "opportunity_number"}: there is only one opportunity to list. For more passages from each attachment, raise max_passages. To read on in one, call get_grant with its attachment_index and attachment_offset.`);
   }
-  const {words, notes: keywordNotes, ifNone, without} = keywordQuery(args.keywords, false, "attachments", true);
+  const {words, exact, notes: keywordNotes, ifNone, without} = keywordQuery(args.keywords, false, "attachments", true);
   if (words.length > MAX_WORDS) throw new ToolError(`keywords has ${words.length} words and phrases. For one opportunity, use at most ${MAX_WORDS} in a call.`);
   rangesOf(args);
   if (!env.ATTACHMENTS_DB) {
@@ -918,7 +918,7 @@ async function searchInside(db: Database, args: Row, one: {id: number | null; nu
   }
   const query = buildQuery(attachmentFilters(args), ref, today, false, true);
   const failing = await unmatched(db, query, row.id);
-  const read = await insideAttachments(env.ATTACHMENTS_DB, failing.length ? [] : words, failing.length || !without ? null : without.match, row.id);
+  const read = await insideAttachments(env.ATTACHMENTS_DB, failing.length ? [] : exact, failing.length || !without ? null : without.exact, row.id);
   if (read.state !== "ok") {
     if (read.state !== "none") env.ATTACHMENTS_FAILED?.();
     throw searchFailed(read.state);
@@ -929,7 +929,7 @@ async function searchInside(db: Database, args: Row, one: {id: number | null; nu
   });
   if (failing.length) return answer([], [...keywordNotes, ...query.notes, unmatchedNote(failing, grant, ref)]);
 
-  const {files, matching, searched, withoutText} = read.inside;
+  const {files, matching, searched, withoutText, repeated} = read.inside;
   const shown = matching.filter(({passages}) => passages.length);
   const {chosen, total} = choosePassages(shown, args.max_passages);
   const leftOut = matching.reduce((sum, file) => sum + file.leftOut, 0);
@@ -951,6 +951,8 @@ async function searchInside(db: Database, args: Row, one: {id: number | null; nu
     ...(!files.length ? [noAttachments(pageOf(row.id), Boolean(row.more_info_url?.trim() || row.more_info_text?.trim()))]
       : n ? [note("attachments_without_text", `${n} of this opportunity's ${plural(files.length, "attachment", "attachments")} ${n === 1 ? "has" : "have"} no text here, so ${n === 1 ? "it was" : "they were"} not searched: `
         + `${n === 1 ? "position" : "positions"} ${inWords(withoutText.map(({position}) => String(position)))}. Open ${n === 1 ? "it" : "them"} on its Grants.gov page: ${pageOf(row.id)}`)] : []),
+    ...(repeated.length ? [note("attachments_same_text", `${repeated.length} of this opportunity's ${files.length} attachments ${repeated.length === 1 ? "has" : "have"} the same text as another one, so that text was searched once: `
+      + `${repeated.length === 1 ? "position" : "positions"} ${inWords(repeated.map(({position, same}) => `${position} (same as ${same})`))}.`)] : []),
     ...keywordNotes,
     // Here a minus leaves out passages, which the setting's description says of whole attachments.
     ...(without && matching.length ? [note("keywords_exclusion", leftOut
@@ -970,7 +972,7 @@ async function searchAttachments(db: Database, raw: Record<string, unknown>, env
   // The default, sent by clients that send every setting, asks for nothing.
   if (args.max_passages !== DEFAULT_PASSAGES) throw new ToolError("max_passages requires opportunity_id or opportunity_number.");
   // The attachments' own index always holds whole words.
-  const {match, notes: keywordNotes, ifNone} = keywordQuery(args.keywords, false, "attachments");
+  const {notes: keywordNotes, ifNone, ...sought} = keywordQuery(args.keywords, false, "attachments");
   rangesOf(args);
   if (!env.ATTACHMENTS_DB) {
     // For as long as the origin server cannot answer, which can be a minute. Before the first read: D1 bills by rows read.
@@ -980,7 +982,7 @@ async function searchAttachments(db: Database, raw: Record<string, unknown>, env
   const today = easternToday();
   const ref = await reference(db);
   const query = buildQuery(attachmentFilters(args), ref, today, false, true);
-  const hits = await findAttachments(env.ATTACHMENTS_DB, match);
+  const hits = await findAttachments(env.ATTACHMENTS_DB, sought);
   if (hits.state !== "ok") {
     if (hits.state !== "none") env.ATTACHMENTS_FAILED?.();
     throw searchFailed(hits.state);
@@ -993,7 +995,7 @@ async function searchAttachments(db: Database, raw: Record<string, unknown>, env
   const ranked = rank(new Map(results.map(({id}) => [id as number, hits.found.get(id)!])));
   const total = ranked.length;
   const page = ranked.slice(offset, offset + limit);
-  const [grants, matches] = await Promise.all([readGrants(db, page.map(({id}) => id), SUMMARY_COLUMNS), shownMatches(env.ATTACHMENTS_DB, match, quotedPart(args.keywords), page)]);
+  const [grants, matches] = await Promise.all([readGrants(db, page.map(({id}) => id), SUMMARY_COLUMNS), shownMatches(env.ATTACHMENTS_DB, sought, quotedPart(args.keywords), page, hits.read)]);
   if (!matches) {
     env.ATTACHMENTS_FAILED?.();
     throw searchFailed("failed");

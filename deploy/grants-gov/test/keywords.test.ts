@@ -430,8 +430,14 @@ test("IT in capitals is a term beside its neighbor, not the pronoun", async () =
 test("15% and 15 percent, 25000 and $25,000 find each other", async () => {
   const find = everywhere("A rate of 15% indirect", "A rate of 15 percent indirect", "Up to $25,000 each", "Up to 25000 each", "Over $1,500,000 in all", "CFDA 25.000");
   for (const keywords of ["15% indirect", "15 percent indirect", "15 per cent indirect", "15-percent indirect", '"15% indirect"', '"15 percent indirect"', '"rate of 15%"', '"rate of 15 percent"']) await find(keywords, [1, 2]);
-  for (const keywords of ['"to $25,000"', '"to 25000"', '"25000 each"', '"25,000 each"']) await find(keywords, [3, 4]);
-  for (const keywords of ["25000 each", "$25,000 each", "25,000 each"]) await find(keywords, [3, 4]);
+  for (const keywords of ['"to 25000"', '"25000 each"', '"25,000 each"']) await find(keywords, [3, 4]);
+  for (const keywords of ["25000 each", "25,000 each"]) await find(keywords, [3, 4]);
+  // In attachments the dollar sign must be there too.
+  const [titles, files] = [titled("Up to $25,000 each", "Up to 25000 each"), attached("Up to $25,000 each", "Up to 25000 each")];
+  for (const keywords of ['"to $25,000"', "$25,000 each"]) {
+    await titles(keywords, [1, 2]);
+    assert.deepEqual((await files(keywords)).ids, [1], keywords);
+  }
   for (const keywords of ["1500000", "$1,500,000", '"$1,500,000"']) await find(keywords, [5]);
   // Listing numbers, codes and numbers with a zero in front are not amounts.
   for (const keywords of ["93.242", "DE-FOA-0003642", "0003642", "PAR-25-243"]) assert.doesNotMatch(keywordQuery(keywords).match, / OR /, keywords);

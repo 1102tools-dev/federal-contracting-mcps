@@ -89,7 +89,7 @@
         "keywords": {
           "type": "string",
           "maxLength": 300,
-          "description": "Words that must all appear in one attachment, anywhere in it; with opportunity_id or opportunity_number, each word or phrase is looked for separately. Put phrases in double quotes, e.g. \"letter of intent\". A word also finds its plural or singular but few other endings; for all of them end it with *, e.g. subaward*. Put a minus before a word to leave out attachments that have it, e.g. broadband -satellite."
+          "description": "Words that must all appear in one attachment, anywhere in it; with opportunity_id or opportunity_number, each word or phrase is looked for separately. Put phrases in double quotes, e.g. \"letter of intent\". A word also finds its plural or singular but few other endings; for all of them end it with *, e.g. subaward*. The symbols +, #, %, $, & and @, and a dot in front of a word, must be in the text as typed, e.g. C++, $500,000 or .NET (not ASP.NET); 50% also finds 50 percent. Put a minus before a word to leave out attachments that have it, e.g. broadband -satellite."
         },
         "opportunity_id": {
           "type": "integer",

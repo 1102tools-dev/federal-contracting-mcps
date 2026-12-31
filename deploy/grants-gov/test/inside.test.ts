@@ -49,6 +49,7 @@ const refused = async (args: Record<string, unknown>) => {
 };
 const WORDS = 'indirect subaward tuition "letter of intent"';
 const TEXT_ONLY = "Only the text of attachments is searched here, and many opportunities, most forecasts among them, have none. For titles and descriptions, use search_grants.";
+const SAME_TEXT = "1 of this opportunity's 6 attachments has the same text as another one, so that text was searched once: position 2 (same as 1).";
 const NO_TEXT = `2 of this opportunity's 6 attachments have no text here, so they were not searched: positions 3 and 4. Open them on its Grants.gov page: ${page(102)}`;
 
 test("several words in one call: every passage of each attachment that has any of them, by word, and the words found nowhere", async () => {
@@ -64,7 +65,7 @@ test("several words in one call: every passage of each attachment that has any o
   assert.deepEqual(attachments[0].passages.map((passage: any) => passage.words), [["indirect"], ["subaward"], ["letter of intent"], ["indirect", "subaward"]], "in the order of the text");
   assert.match(attachments[0].passages[2].snippet, /^\.\.\..*A letter of intent is due May 1\..*\.\.\.$/);
   assert.ok(!("snippet" in attachments[0]) && !("match_offset" in attachments[0]));
-  assert.deepEqual(answer.notes, ['Not found in any of this opportunity\'s attachments that have text: "tuition".', NO_TEXT, TEXT_ONLY]);
+  assert.deepEqual(answer.notes, ['Not found in any of this opportunity\'s attachments that have text: "tuition".', NO_TEXT, SAME_TEXT, TEXT_ONLY]);
 });
 
 test("each match_offset opens get_grant at the passage, in characters, also after an emoji", async () => {
@@ -79,7 +80,7 @@ test("each match_offset opens get_grant at the passage, in characters, also afte
 test("no word found: no result, the words named, and the files that were not searched", async () => {
   const answer = await search({keywords: 'tuition "graduate student"', opportunity_id: 102});
   assert.deepEqual([answer.total_matches, answer.results], [0, []]);
-  assert.deepEqual(answer.notes, ['Not found in any of this opportunity\'s attachments that have text: "tuition", "graduate student".', NO_TEXT, TEXT_ONLY]);
+  assert.deepEqual(answer.notes, ['Not found in any of this opportunity\'s attachments that have text: "tuition", "graduate student".', NO_TEXT, SAME_TEXT, TEXT_ONLY]);
 });
 
 test("files with no text: one, one that points to a page that was read, and an opportunity with no attachment", async () => {
@@ -209,5 +210,5 @@ test("the settings as described, and what the log keeps of a call: the filter's 
   assert.deepEqual(FILTERS.search_attachments, ["agency", "closing_from", "closing_to", "eligibility", "keywords", "max_award_ceiling", "min_award_ceiling", "opportunity_id", "opportunity_number", "posted_from", "posted_to", "statuses"]);
   const args = {keywords: WORDS, opportunity_id: 102, max_passages: 1};
   const label = outcome(JSON.stringify({method: "tools/call", params: {name: "search_attachments", arguments: args}}), JSON.stringify({result: await call(args)}));
-  assert.equal(label, "size=1-9;filters=keywords,opportunity_id;notes=attachment_text_only,attachments_without_text,more_passages,words_not_found");
+  assert.equal(label, "size=1-9;filters=keywords,opportunity_id;notes=attachment_text_only,attachments_same_text,attachments_without_text,more_passages,words_not_found");
 });

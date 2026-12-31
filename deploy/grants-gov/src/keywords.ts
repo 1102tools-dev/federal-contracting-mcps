@@ -8,6 +8,7 @@
 // (genetics, genetic), and the joined, hyphenated and spaced spellings of a compound, are
 // added here, to the query.
 import {ToolError} from "./args.ts";
+import {exactTerm, hasMarks, plainTerm, type Exact} from "./exact.ts";
 import {note, type Note, type NoteCode} from "./notes.ts";
 
 // ---------- plurals ----------
@@ -151,6 +152,13 @@ function phraseSpellings(phrase: string): string[] {
 
 /** Stands for the comma inside a number: "25,000" is two words in the index, "25" and "000". */
 const COMMA = "\u0002";
+
+/** Fractions in one character, which are words of the index: "8 1/2" is "8 \u00bd" or "8\u00bd". */
+const FRACTIONS: Record<string, string> = {"1/2": "\u00bd", "1/3": "\u2153", "2/3": "\u2154", "1/4": "\u00bc", "3/4": "\u00be"};
+function fractionForms(text: string): string[] {
+  const fraction = (gap: string) => text.replace(/(?<![\p{L}\p{N}/])(\d+[- ])?([123]\/[234])(?![\p{L}\p{N}/])/gu, (all, whole: string | undefined, typed: string) => (FRACTIONS[typed] ? `${whole ? whole.slice(0, -1) + gap : ""}${FRACTIONS[typed]}` : all));
+  return [...new Set([fraction(" "), fraction("")])].filter(form => form !== text);
+}
 
 /** The other ways to write the numbers in a term: "$25,000" and "25000", and in a longer phrase "10% de minimis" and "10 percent
  * de minimis". The index drops "%", so on its own "15%" is the word "15". */
@@ -349,6 +357,11 @@ const SYMBOLS_IGNORED_AFTER = "?, ^ and ~ were ignored after a word in keywords;
 
 /** Stands for the slash of a term slashed() keeps whole. */
 const SLASH = "\u0001";
+/** Stand for the plus of "C++" and the parentheses of "8(a)", which part words elsewhere. In attachments only. */
+const [PLUS, OPENS, CLOSES] = ["\u0003", "\u0004", "\u0005"];
+const STUCK_PLUS = /(?<=[\p{L}\p{N}\p{M}]\+*)\+(?=\+*(?:[^\p{L}\p{N}+]|$))/gu;
+/** "8(a)", "200.414(f)", "10(b)(1)", not "3 (three)". */
+const PARAGRAPH = /(?<![\p{L}\p{N}.,$])\d+(?:\.\d+)*(?:\([\p{L}\p{N}]{1,4}\))+(?![\p{L}\p{N}])/gu;
 const SLASHED = /(?<![\p{L}\p{N}\p{M}/&]|[\p{L}\p{N}][-\u2010\u2011\u2013])[\p{L}\p{N}]+(?:\/[\p{L}\p{N}]+)+(?![\p{L}\p{N}\p{M}/&*]|[-\u2010\u2011\u2013][\p{L}\p{N}])/gu;
 /** NOT in a sentence, as Grants.gov titles have it: "THIS IS NOT A REQUEST FOR APPLICATIONS", "Clinical Trial NOT Allowed", "DO NOT APPLY". */
 const PLAIN_NOT = /(?<![\p{L}\p{N}])(?:NOT (?:A REQUEST|ALLOWED|[Aa]llowed)|DO NOT \p{L}+)(?![\p{L}\p{N}])/gu;
@@ -429,6 +442,19 @@ const MARK_AFTER_WORD = /[\p{L}\p{N}\p{M}]\?+(?![\p{L}\p{N}?*^~])/u;
 /** Where a symbol is part of an address, or says "number": "FOA# PAR-25-243", "CFDA # 84.215". */
 const OWN_SYMBOLS = /https?:\S+|[\p{L}\p{N}._-]+@(?=[\p{L}\p{N}])|(?<=\p{L})#|#(?= ?[\p{L}\p{N}-]*\d)/gu;
 
+/** Symbols that say something and are not looked for in attachments, with what they were typed in. */
+function ignoredSymbols(keywords: string): string[] {
+  const found: string[] = [];
+  for (const [, phrase, typed] of keywords.matchAll(/["\u201c\u201d]([^"\u201c\u201d]*)["\u201c\u201d]|([^\s"\u201c\u201d]+)/g)) {
+    const text = (phrase ?? typed).trim();
+    // In <word> and [word] they are brackets. One of the others stands for something only where it touches a word.
+    const inner = text.replace(/^([^\p{L}\p{N}]*)[<[{](.*)[>\]}]([^\p{L}\p{N}]*)$/su, "$1$2$3");
+    const others = [...new Set([...inner.matchAll(/[<>\u2264\u2265=\u20ac\u00a3\u00a5[\]{}]|(?<!\S)[+#%$@]+(?!\S)/g)].flatMap(([symbols]) => [...symbols]))];
+    if (others.length) found.push(`${others.join(" ")} was ignored in ${JSON.stringify(text)}: the only symbols matched are +, #, %, $, & and @, and a dot in front of a word.`);
+  }
+  return [...new Set(found)];
+}
+
 /** Notes on the symbols droppedSymbols() does not name. "&", "+" and "/" between words need none, since both words are
  * required, nor do parentheses, which are read as such. `asked`: the keywords are a question. */
 function looseSymbols(keywords: string, asked: boolean): string[] {
@@ -463,6 +489,10 @@ interface Term {
   minus: boolean;
   /** Its place among the words typed, AND and OR counted. */
   at: number;
+  /** As typed, with the marks on either side of it. */
+  typed: string;
+  /** It has marks that are looked for (attachments only): "C++", "8(a)", "$500". */
+  marked: boolean;
   /** The number it ends with, as typed, and whether it is a percentage. */
   number: string | null;
   percent: boolean;
@@ -470,11 +500,13 @@ interface Term {
 
 /** `searched`: what the notes say is searched; every word must be in one attachment, and a word left out leaves out the attachment.
  * `ifNone`: notes for an answer with no matches.
+ * `exact`: for attachments, each of the words in `match` with what the index cannot tell (exact.ts), and in `without` the same of those to leave out.
  * `each`: every word or phrase is looked for by itself (one opportunity's attachments); `words` has each one, as typed, and its query, and
  * `without` those to leave out, which the caller does and says.
  * `percents`: the numbers asked for as a percentage, which texts are to be ranked by, since the index has no "%".
  * `stemmed`: the index in use still holds word stems (one built before the index held whole words). */
-export function keywordQuery(keywords: string, stemmed = false, searched: "opportunities" | "attachments" = "opportunities", each = false): {match: string; notes: Note[]; ifNone: Note[]; percents: string[]; words: {word: string; match: string}[]; without: {words: string[]; match: string} | null} {
+export function keywordQuery(keywords: string, stemmed = false, searched: "opportunities" | "attachments" = "opportunities", each = false): {match: string; notes: Note[]; ifNone: Note[]; percents: string[]; words: {word: string; match: string}[]; exact: Exact[]; without: {words: string[]; match: string; exact: Exact[]} | null} {
+  const inTexts = searched === "attachments";
   const terms: Term[] = [];
   const ignored = new Set<string>();
   const notes: Note[] = [];
@@ -482,7 +514,7 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
   let not = false; // the next term is one to leave out
   let group = 0; // how many parentheses deep inside "-( ... )" or "NOT ( ... )"
   let at = 0;
-  const add = (text: string, quoted: boolean, prefix: boolean, minus: boolean, hyphenated = false, percent = quoted && PERCENT_SIGN.test(text) && !/\s\S/.test(text.trim())) => {
+  const add = (text: string, quoted: boolean, prefix: boolean, minus: boolean, hyphenated = false, percent = quoted && PERCENT_SIGN.test(text) && !/\s\S/.test(text.trim()), raw = text) => {
     at++;
     const parts = wordsOf(text);
     if (!parts[0]) return;
@@ -498,15 +530,25 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
     const spellings = quoted ? phraseSpellings(text) : range ? [] : [otherSpelling(parts, hyphenated) ?? []].flat();
     // "PI/PD" is "PD/PI"; "AN AI" is not "AI/AN".
     if (slashed && parts.length === 2 && parts.every(part => /^\p{L}+$/u.test(part) && !FILLER.has(part.toLowerCase()))) spellings.push(`${parts[1]} ${parts[0]}`);
-    terms.push({parts, others: [...spellings, ...numberForms(text), ...numberSpelling(parts), ...(percent ? [asPercent(parts)] : [])], shown: parts.join(" ") + (star ? "*" : ""), quoted, hyphenated, slashed, range, prefix: star, excluded: minus || not || group > 0, minus: minus && !not && !group, at,
+    // Something in it was read otherwise ("cancer^2"): then as it was read.
+    const typed = asTyped(wordsOf(raw).join(" ") === parts.join(" ") ? raw : text, false);
+    const marked = inTexts && hasMarks(typed, COMMA);
+    const spelled = inTexts ? [...fractionForms(typed), ...(quoted && /^\d+ percent$/i.test(typed.trim()) ? [`${parts[0]}%`] : [])] : [];
+    const shown = marked ? asTyped(typed).trim().replace(/^[^\p{L}\p{N}.+#%$&@]+|[^\p{L}\p{N}\p{M}+#%$&@)]+$/gu, "").replace(/\s+/g, " ") : parts.join(" ");
+    terms.push({parts, others: [...spellings, ...(marked ? numberForms(typed) : []), ...numberForms(text), ...numberSpelling(parts), ...(percent ? [asPercent(parts)] : []), ...spelled], shown: shown + (star ? "*" : ""), typed, marked, quoted, hyphenated, slashed, range, prefix: star, excluded: minus || not || group > 0, minus: minus && !not && !group, at,
       number: text.replaceAll(COMMA, ",").match(/\d(?:[\d,.]*\d)?(?=\D*$)/)?.[0] ?? null, percent});
     not = false;
   };
 
+  /** Without what stands for other marks; `commas`: those of numbers too. */
+  function asTyped(part: string, commas = true): string {
+    const marks = part.replaceAll(SLASH, "/").replaceAll(PLUS, "+").replaceAll(OPENS, "(").replaceAll(CLOSES, ")");
+    return commas ? marks.replaceAll(COMMA, ",") : marks;
+  }
   const typedPhrases = doubleQuoted(keywords);
   if (typedPhrases.phrases.length) say("keywords_read_as", `Words in single quotes were read as a phrase: ${typedPhrases.phrases.map(phrase => JSON.stringify(phrase)).join(", ")}.`);
   let noCost = "";
-  const text = outside(typedPhrases.text.replace(/(?<![\p{L}\p{N}])NEAR(?:\/\d+(?![\p{L}\p{N}])|\s*\(([^()]*?),\s*\d+\s*\))/gu, (_, inside?: string) => (inside === undefined ? "NEAR" : `NEAR (${inside})`)),
+  const read = outside(typedPhrases.text.replace(/(?<![\p{L}\p{N}])NEAR(?:\/\d+(?![\p{L}\p{N}])|\s*\(([^()]*?),\s*\d+\s*\))/gu, (_, inside?: string) => (inside === undefined ? "NEAR" : `NEAR (${inside})`)),
     part => part.replace(BARE_IM, "I'm").replace(BARE_NOT, "$1n't"))
     // In quotes, "no cost sharing" is a phrase to look for.
     .replace(NO_COST_SHARE, (match, no?: string) => { noCost ||= no?.toLowerCase() ?? ""; return no ? "" : match; })
@@ -525,7 +567,7 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
     .replace(/(?<=\p{L})#(?=[\p{L}\p{N}]*\d)|(?<=(?<![\p{L}\p{N}])(?:no|nos|num))\.(?=[\p{L}\p{N}]*\d)/giu, " ")
     .replace(/(?<![\p{L}\p{N}])not for profits?(?![\p{L}\p{N}])/giu, match => match.replaceAll(" ", "-"))
     .replace(KEPT, match => match.replace(" ", "-"));
-  const asTyped = (part: string) => part.replaceAll(SLASH, "/").replaceAll(COMMA, ",");
+  const text = inTexts ? outside(read, part => part.replace(PARAGRAPH, match => match.replaceAll("(", OPENS).replaceAll(")", CLOSES)).replace(STUCK_PLUS, PLUS)) : read;
   // A minus leaves a word out only at the start or after a space: in "(RCORP)-Technical" it is a dash.
   const opens = (index: number) => index === 0 || /[\s(]/.test(text[index - 1]);
   for (const {index, 1: minus, 2: phrase, 3: star, 4: mark, 5: typed} of text.matchAll(TOKEN)) {
@@ -583,7 +625,7 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
         const inner = bare.replace(/\*+$/, "");
         if (/[*?^~]/.test(inner)) say("keywords_symbol_ignored", SYMBOLS_IGNORED);
         const clean = plainSymbols(inner).replace(/^[*?^~]+/, "");
-        add(clean, false, inner !== bare, excluded, HYPHENATED.test(clean) || clean.includes(SLASH), PERCENT_SIGN.test(part));
+        add(clean, false, inner !== bare, excluded, HYPHENATED.test(clean) || clean.includes(SLASH), PERCENT_SIGN.test(part), part);
       }
     }
   }
@@ -591,7 +633,7 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
   if ((text.match(/["\u201c\u201d]/g)?.length ?? 0) % 2) say("keywords_symbol_ignored", "A quotation mark in keywords has no partner, so the words after it were not read as a phrase.");
 
   // "Invited to Apply -Byrne Grants/Byrne Program": a word asked for as well is not one to leave out.
-  const same = (term: Term) => term.parts.join(" ").toLowerCase();
+  const same = (term: Term) => (term.marked ? term.typed.trim() : term.parts.join(" ")).toLowerCase();
   // Nor is a small word: "-The American Center".
   for (const term of terms) {
     if (term.minus && (terms.some(other => !other.excluded && same(other) === same(term)) || (!term.quoted && /^(?:an?|the|of|for|to|in|on|at|by|with|from|and)$/.test(same(term))))) term.excluded = false;
@@ -612,6 +654,7 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
     drop[i] = true;
     wanted[i - 1].others.push(asPercent(wanted[i - 1].parts));
     wanted[i - 1].percent = true;
+    if (inTexts) Object.assign(wanted[i - 1], {typed: `${wanted[i - 1].typed}%`, marked: true, shown: `${wanted[i - 1].shown} percent`});
   } });
   let kept = wanted.filter((term, i) => term.prefix || !drop[i]);
   // Nothing but such words: the ones that say most are what is asked for, words of a question last.
@@ -624,14 +667,14 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
     const status = small.some(word => STATUS_WORD.test(word) || word === "current") ? " To search by status, use the statuses setting." : "";
     say("keywords_filler_dropped", `Not required in keywords: ${small.map(word => JSON.stringify(word)).join(", ")}. Such words say little about what an opportunity is for; put a word in double quotes to require it.${status}`);
   }
-  const symbols = droppedSymbols(typedPhrases.text).filter(({as}) => !as.some(word => small.includes(word.toLowerCase())));
+  const symbols = inTexts ? [] : droppedSymbols(typedPhrases.text).filter(({as}) => !as.some(word => small.includes(word.toLowerCase())));
   if (symbols.length) {
     say("keywords_symbol_ignored", `Symbols beside a word or number are not searched: ${symbols.slice(0, 5).map(({typed, as}) => `${JSON.stringify(typed)} was looked for as ${as.map(word => JSON.stringify(word)).join(" or ")}`).join("; ")}.`
       + (symbols.slice(0, 5).some(({as}) => as.length > 1) ? " The percent sign is not searchable, so any mention of the number matches." : ""));
   }
   const typedWords = typedPhrases.text.match(/[\p{L}\p{N}]+/gu) ?? [];
   const asked = typedWords.some(word => ASKING.has(word.toLowerCase())) || asksFor(typedWords);
-  for (const text of looseSymbols(typedPhrases.text, asked)) {
+  for (const text of [...looseSymbols(typedPhrases.text, asked).filter(text => !inTexts || !text.startsWith("Symbols are not searched")), ...(inTexts ? ignoredSymbols(typedPhrases.text) : [])]) {
     // The note on symbols inside or before a word says the same of those after one.
     if (text !== SYMBOLS_IGNORED_AFTER || !notes.some(made => made === SYMBOLS_IGNORED)) say("keywords_symbol_ignored", text);
   }
@@ -644,14 +687,25 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
   /** How IT was read, for an answer with no matches. */
   const technology: string[] = [];
   const words = new Map<string, string>();
+  const exact = new Map<string, Exact>();
+  /** A term with what the index cannot tell. */
+  const exactly = ({parts, others, quoted, hyphenated, prefix, typed, shown, percent}: Term, related = !quoted): Exact => {
+    const forms = (text: string, first: boolean) => alternatives(wordsOf(text), [], prefix, stemmed, {related: related && first, heads: quoted || hyphenated});
+    const last = parts.at(-1)!;
+    return exactTerm({word: shown, quoted, comma: COMMA, percent, name: /^\p{Lu}{3,}$/u.test(last) && (mixedCase || last.length < 6) ? last : null,
+      ways: [{text: typed, forms: forms(typed, true)}, ...others.map(text => ({text, forms: forms(text, false), split: parts.length === 1 && wordsOf(text).length === 2 && wordsOf(text).join("") === parts[0]}))]});
+  };
   const query = (list: Term[]): string[] => {
     const out: string[] = [];
-    const name = (word: string) => { if (!words.has(word)) words.set(word, out.at(-1)!); };
+    const name = (word: string, term = plainTerm(word, false, [out.at(-1)!])) => {
+      if (inTexts && !words.has(word)) exact.set(word, {...term, word});
+      if (!words.has(word)) words.set(word, out.at(-1)!);
+    };
     for (let i = 0; i < list.length; i++) {
       const {parts, others, quoted, hyphenated, prefix} = list[i];
       const next = list[i + 1];
       // "Phase I" and "Phase I/II": the word and its numeral side by side.
-      if (next && !next.quoted && !next.prefix && next.at === list[i].at + 1 && isLabel(plain(list[i])) && next.parts.every(part => isNumeral(parts[0], part))
+      if (next && !next.quoted && !next.prefix && !next.marked && next.at === list[i].at + 1 && isLabel(plain(list[i])) && next.parts.every(part => isNumeral(parts[0], part))
         && (next.parts.length === 1 || next.slashed || next.range) && !(/^k$/i.test(plain(next)) && plain(list[i + 2]) === "12")) {
         const beside = (numerals: string[]) => anyOf([...pluralForms(parts[0]).flatMap(label => numerals.map(numeral => `"${label} ${numeral}"`)),
           ...(LONG_NUMERAL.test(`${parts[0]} ${next.parts[0]}`) ? otherSections(parts[0], next.parts[0]) : [])]);
@@ -677,7 +731,7 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
       const own = anyOf(forms);
       // Two words side by side that are one compound: "health care" also finds "healthcare".
       const [first, second] = [plain(list[i]), plain(next)];
-      const pair = first && second && !prefix && wanted.indexOf(next) === wanted.indexOf(list[i]) + 1 ? (first + second).toLowerCase() : "";
+      const pair = first && second && !prefix && !list[i].marked && !next.marked && wanted.indexOf(next) === wanted.indexOf(list[i]) + 1 ? (first + second).toLowerCase() : "";
       if (pair && (/^\p{L}\p{N}{2,}$/u.test(pair) ? !/^[ai]$/i.test(first) : apart(pair)?.startsWith(`${first.toLowerCase()} `))) {
         if (each) {
           // Each of the two by itself, and the compound for both.
@@ -692,21 +746,22 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
         i++;
         const both = `${own} AND ${anyOf(alternatives(next.parts, [], next.prefix, stemmed, {related: true}))}`;
         out.push(`((${both}) OR ${alternatives([pair], [], next.prefix, stemmed).join(" OR ")})`);
+        if (inTexts) exact.set(`${first} + ${second}`, plainTerm(`${first} ${second}`, false, [out.at(-1)!]));
       } else {
         out.push(own);
-        name(list[i].shown);
+        name(list[i].shown, inTexts ? exactly(list[i]) : undefined);
       }
     }
     return [...new Set(out)];
   };
   let match = query(kept).join(" AND ");
-  let without: {words: string[]; match: string} | null = null;
+  let without: {words: string[]; match: string; exact: Exact[]} | null = null;
   if (left.length) {
     // One NOT over all of them: a chain of NOTs nests, and FTS5 limits the depth.
     const terms = left.flatMap(term => alternatives(term.parts, term.others, term.prefix, stemmed, {heads: term.quoted || term.hyphenated}));
     const leftOut = anyOf([...new Set(terms)]);
     match = `(${match}) NOT ${leftOut}`;
-    without = {words: [...new Set(left.map(term => term.shown))], match: leftOut};
+    without = {words: [...new Set(left.map(term => term.shown))], match: leftOut, exact: inTexts ? left.map(term => exactly(term, false)) : []};
     if (!each) say("keywords_exclusion", `${searched === "attachments" ? "Attachments" : "Opportunities"} that mention ${without.words.map(word => JSON.stringify(word)).join(" or ")} were left out${stemmed ? ", with those that hold a word of the same root" : ""}.${searched === "attachments" ? " Another attachment of the same opportunity may still mention it." : ""}`);
   }
   // Looked for one by one, alternatives need no OR.
@@ -716,5 +771,5 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
   const ifNone = kept.length > 1 && !each ? [note("keywords_none_matched", `Nothing matched: every word in keywords is required${searched === "attachments" ? ", all in one attachment" : ""}. Try fewer words.`)] : [];
   if (technology.length) ifNone.push(note("keywords_read_as", `IT in keywords was read as information technology and looked for right beside its neighbor: ${technology.join(" or ")}.`));
   return {match, notes, ifNone, percents: [...new Set(kept.flatMap(({percent, number}) => (percent && number ? [number] : [])))],
-    words: [...words].map(([word, match]) => ({word, match})), without};
+    words: [...words].map(([word, match]) => ({word, match})), exact: [...exact.values()], without};
 }
