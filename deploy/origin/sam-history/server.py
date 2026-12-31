@@ -320,7 +320,9 @@ def _wording(marked: str) -> str:
 # deploy/sam-gov/src/attachment-search.ts): their words, each with its other spellings, and what is between, before and after them,
 # where a space stands for anything that is no letter or digit.
 # Two more keys: `joins`, in place of the gaps, has "(", ")" and "-" where a short code has to have them (8(a), A-10), and with `number` a
-# number is a whole one, as it is with a symbol: 675,008.12 is not in 2,675,008.12.
+# number is a whole one, as it is with a symbol: 675,008.12 is not in 2,675,008.12. With `group`, on a number without commas, a match is
+# none where it is only part of a number with commas (_GROUPED): 250 is not in 250,000 or 1,250. The index finds such a word by itself, so these
+# terms are also found where the index has a text's words otherwise than written (_any_form).
 _WORD_CHAR, _OTHER_CHAR = r"[^\W_]", r"[\W_]"
 _HYPHEN = "[-\u00ad\u2010-\u2015\u2212]"
 _LIGATURE = re.compile("ff[il]?|f[il]")
@@ -371,6 +373,45 @@ def _spelled(word: str) -> str:
     return _LIGATURE.sub(lambda found: _LIGATURES[found[0]], re.escape(word))
 
 
+@functools.lru_cache(maxsize=None)
+def _single_forms() -> dict[str, str]:
+    """For a letter or digit, the single characters that stand for it, as \u00b2 does for 2."""
+    forms: dict[str, str] = {}
+    for char, plain in _single_characters()[1].items():
+        if len(plain) == 1 and len(char.lower()) == 1:
+            forms[plain.lower()] = forms.get(plain.lower(), "") + char.lower()
+    return forms
+
+
+def _any_form(word: str) -> str:
+    """A pattern for a word in every form that indexed_words (sam_attachments_index.py) reads as it."""
+    out, at, forms = [], 0, _single_forms()
+    while at < len(word):
+        joined = _LIGATURE.match(word, at)
+        out.append(_LIGATURES[joined[0]] if joined else f"[{re.escape(word[at] + forms.get(word[at], ''))}]")
+        at += len(joined[0]) if joined else 1
+    return f"(?:{JOINED})?".join(out)
+
+
+# A number with commas, and its decimals. Not the end of a list such as 2026,250,300 or 52.219,252. As in sam_attachments_index.py.
+_GROUPED = re.compile(r"(?<![0-9])(?<![0-9][.,])([0-9]{1,3}(?:,[0-9]{3})+)(?![0-9])(?:\.[0-9]+)?")
+
+
+_COMMA_NUMBER = frozenset("0123456789,.")
+
+
+def _part_of_number(text: str, start: int, end: int) -> bool:
+    """Whether a match begins or ends inside a number with commas."""
+    if not (start and text[start - 1] in ",.") and text[end:end + 1] != ",":
+        return False
+    lo, hi = start, end
+    while lo and text[lo - 1] in _COMMA_NUMBER:
+        lo -= 1
+    while hi < len(text) and text[hi] in _COMMA_NUMBER:
+        hi += 1
+    return any(found.start() < start < found.end() or found.start() < end < found.end(1) for found in _GROUPED.finditer(text, lo, hi))
+
+
 def _signs(run: str) -> str:
     return run[:1] if run[:1] == "&" else run[:SYMBOL_RUN]
 
@@ -379,12 +420,13 @@ class _Term:
     def __init__(self, how: dict[str, Any]) -> None:
         words, gaps = [[_fold(word) for word in forms] for forms in how["words"]], how.get("joins") or how["gaps"]
         first, last = gaps[0], gaps[-1]
-        joins = bool(how.get("joins"))
+        joins, self.group = bool(how.get("joins")), bool(how.get("group"))
+        spelled = _any_form if self.group else _spelled
         symbols = any(gap.strip() for gap in gaps) or bool(how.get("number"))
         # With a symbol, a number is a whole one: 50% is not in 0.50%, nor $5,000 in $5,000,000.
         find = _between(first) if first else f"(?<!{_WORD_CHAR})" + (r"(?<!\d[.,])" if symbols and words[0][0][0].isdigit() else "")
         for place, forms in enumerate(words):
-            find += f"(?:{'|'.join(_spelled(form) for form in sorted(forms, key=len, reverse=True))})"
+            find += f"(?:{'|'.join(spelled(form) for form in sorted(forms, key=len, reverse=True))})"
             if place + 1 < len(words):
                 find += _between(gaps[place + 1]) if gaps[place + 1].strip() else f"{_OTHER_CHAR}+"
         if last:
@@ -396,7 +438,7 @@ class _Term:
         # with the symbols that touch it.
         self.mark = b"" if joins else max((run[0] for gap in gaps for run in re.finditer(r"([^ ])\1*", gap)), key=len, default="").encode()
         touching = lambda gap: "" if joins or "&" in gap else gap
-        written = [len(forms) == 1 and not _LIGATURE.search(forms[0]) for forms in words]  # in one way only
+        written = [len(forms) == 1 and not (_LIGATURE.search(forms[0]) or self.group and not forms[0].isdigit()) for forms in words]  # in one way only
         whole = [touching(gaps[i].rpartition(" ")[2]) + forms[0] + touching(gaps[i + 1].partition(" ")[0]) for i, forms in enumerate(words) if written[i]]
         self.piece = max(whole, key=lambda piece: (any(not char.isalnum() for char in piece), len(piece)), default="")
 
@@ -432,9 +474,11 @@ class _Term:
         return list(self._own_spans(folded))
 
     def _own_spans(self, folded: str) -> Iterator[tuple[int, int]]:
-        """Without those that start in the next page's first words."""
-        end = folded.find(PAGE_END)
-        return self._spans(folded) if end < 0 else itertools.takewhile(lambda span: span[0] < end, self._spans(folded))
+        """Without those that start in the next page's first words, or are only part of a number."""
+        end, spans = folded.find(PAGE_END), self._spans(folded)
+        if self.group:
+            spans = (span for span in spans if not _part_of_number(folded, *span))
+        return spans if end < 0 else itertools.takewhile(lambda span: span[0] < end, spans)
 
     def _spans(self, folded: str) -> Iterator[tuple[int, int]]:
         if self.piece not in folded:
@@ -682,34 +726,57 @@ def _over_page_ends(words: str) -> list[str]:
     return [" ".join([*each[:cut], *(NEXT_PAGE + word for word in each[cut:])]) for cut in range(max(1, len(each) - NEXT_WORDS), len(each))]
 
 
+NUMBER_MARK = "\ue001"  # as in sam_attachments_index.py
+
+
+def _number_marks(words: str) -> list[str]:
+    """The words the index has for a page where a number at the start or end of a phrase is only part of longer ones with commas (number_marks
+    in sam_attachments_index.py)."""
+    each = _fold(_plain_characters(words)).split()
+    few = lambda word, least: word.isascii() and word.isdigit() and least <= len(word) <= 3
+    if len(each) == 1:
+        return [NUMBER_MARK + each[0]] if few(each[0], 1) else []
+    marks = []
+    if each and few(each[0], 3) and not each[1].isdigit():
+        marks.append(f"{NUMBER_MARK}{each[0]}{NUMBER_MARK}{each[1]}")
+    if each and few(each[-1], 1) and not each[-2].isdigit():
+        marks.append(f"{each[-2]}{NUMBER_MARK}{each[-1]}{NUMBER_MARK}")
+    return marks
+
+
 def _widened(conn: sqlite3.Connection, statements: list[tuple[str, list[Any]]]) -> tuple[list[tuple[str, list[Any]]], bool]:
     """The statements with each phrase of their queries also in its other forms, but only those that some attachment has: nearly every query
-    stays as it is. And whether one of those forms goes over a page's end. In a search across notices, a phrase on more than COMMON_PAGES
-    pages is not looked for over page ends: that found no other notice for any of 25 common phrases (December 2026),
-    but makes the search slower and changes its order."""
-    known: dict[str, str] = {}
+    stays as it is. A phrase that begins or ends with a number leaves out the pages that have it only as part of longer ones, if the index has any
+    marked so; but not in a query that ends in a space, which is about pages found before (ofFound in deploy/sam-gov/src/attachment-search.ts).
+    And whether one of those forms goes over a page's end. In a search across notices, a phrase on more than COMMON_PAGES pages is not looked for
+    over page ends: that found no other notice for any of 25 common phrases (December 2026), but makes the search slower and changes its order."""
+    known: dict[str, tuple[str, str]] = {}
     ranked = any("bm25(" in sql or "exact_rank(" in sql for sql, _ in statements)
 
     def has(match: str, pages: int = 1) -> bool:
         return conn.execute("SELECT count(*) FROM (SELECT 1 FROM passages_fts WHERE passages_fts MATCH ? LIMIT ?)", (match, pages)).fetchone()[0] >= pages
 
-    def phrase(found: re.Match[str]) -> str:
+    any_of = lambda matches: f"({' OR '.join(matches)})" if len(matches) > 1 else matches[0]
+
+    def phrase(found: re.Match[str], again: bool) -> str:
         whole, words, star = found[0], found[1], found[2]
         if whole not in known:
             spelled = [words, *_other_forms(words, star)]
-            held = [match for form in spelled[1:] if has(match := f'"{form}"{star}')]
+            same, over = [whole, *(match for form in spelled[1:] if has(match := f'"{form}"{star}'))], []
             if " " in words.strip() and not (ranked and has(whole, COMMON_PAGES)):
-                held += [match for form in spelled for over in _over_page_ends(form) if has(match := f'"{over}"{star}')]
-            known[whole] = f"({' OR '.join([whole, *held])})" if held else whole
-        return known[whole]
+                over = [match for form in spelled for each in _over_page_ends(form) if has(match := f'"{each}"{star}')]
+            marks = [] if star else [match for mark in _number_marks(words) if has(match := f'"{mark}"')]
+            all_of_them = any_of([*same, *over])
+            known[whole] = (any_of([f"({any_of(same)} NOT {any_of(marks)})", *over]) if marks else all_of_them, all_of_them)
+        return known[whole][again]
 
     def query(text: str) -> str:
         # NEAR takes phrases only.
-        out, at = "", 0
+        out, at, widen = "", 0, functools.partial(phrase, again=text.endswith(" "))
         for near in _NEAR.finditer(text):
-            out += _QUOTED.sub(phrase, text[at:near.start()]) + _plain_characters(near[0])
+            out += _QUOTED.sub(widen, text[at:near.start()]) + _plain_characters(near[0])
             at = near.end()
-        return out + _QUOTED.sub(phrase, text[at:])
+        return out + _QUOTED.sub(widen, text[at:])
 
     def param(value: Any) -> Any:
         if not isinstance(value, str) or '"' not in value:
@@ -727,7 +794,7 @@ def _widened(conn: sqlite3.Connection, statements: list[tuple[str, list[Any]]]) 
         return value
 
     widened = [(sql, [param(value) for value in params] if " MATCH " in sql else params) for sql, params in statements]
-    return widened, any(NEXT_PAGE in query for query in known.values())
+    return widened, any(NEXT_PAGE in query for query, _ in known.values())
 
 
 def _index_connection() -> sqlite3.Connection:

@@ -76,6 +76,31 @@ const SYMBOLS: [string, string[]][] = [
   ["52.222-50", [MIXED]], ["lathe_control", [MIXED]], ["develop*", [MIXED]], ["lathe -clean*", [SIGNS, MIXED]], ["lathe NOT smith", [SIGNS, MIXED]], ["Python?", [SIGNS, PLAIN]],
 ];
 
+test("terms: a number without commas that could be part of one with them is marked, and only that", () => {
+  const marked = (typed: string) => attachmentTerms(typed).words.map(({how: {group}}) => Boolean(group));
+  for (const typed of ["250", "(250)", "250.", "5", "000", "250.00", '"250 gallons"', '"qty 250"', '"option year 1"']) assert.deepEqual(marked(typed), [true], typed);
+  for (const typed of ["2026", "541512", "SF-1449", "52.211-12", "800-171", "440-RS024-8", "250-300", "24/7", "250*", "$250", "250%", "250,000", "8(a)", "A-10", "services", '"30 days"', '"100 1/2 inch"', '"25 of 2026"']) assert.ok(!marked(typed)[0], typed);
+  assert.deepEqual(attachmentTerms('lathe -"250" -bond').without, {words: ["250", "bond"], match: '("250" OR "bond")', symbols: [], plain: [{match: '"250"', how: {words: [["250"]], gaps: ["", ""], star: false, group: true}}, {match: '"bond"', how: {words: [["bond"]], gaps: ["", ""], star: false}}]});
+});
+
+// Across notices the index says so, which the server asks for (tests/test_sam_across_notices_origin.py).
+test("a number is not found as part of a longer one in a notice, and is shown where it is by itself", async () => {
+  const [LONG, WHOLE] = ["2a".repeat(16), "2b".repeat(16)], pad = "of a kind that any vendor may offer ".repeat(12);
+  const page = (text: string) => ({page: 1, at: 0, text});
+  const more = {[LONG]: {naics_code: "332420"}, [WHOLE]: {naics_code: "332420"}};
+  const long = indexWith(LONG, [{filename: "long.pdf", chars: 3000, passages: [page("A tank for $1,250,000 or $250,000.")]}]);
+  const whole = indexWith(WHOLE, [{filename: "whole.pdf", chars: 3000, passages: [page(`Up to $250,000 for a tank ${pad}of 250 gallons.`)]}]);
+  for (const [notice, file, count, word] of [[LONG, long, 0, "tank"], [WHOLE, whole, 1, "gallons"]] as const) {
+    const answer = await insideNotice(origin({}, more, {file}), {noticeId: notice, terms: attachmentTerms('250 tank "$250,000"')}) as any;
+    assert.deepEqual([answer.files[0].matches_by_word["250"], answer.files[0].matches_by_word["$250,000"]], [count, 1]);
+    const without = await insideNotice(origin({}, more, {file}), {noticeId: notice, terms: attachmentTerms(`${word} -"250" -bond`)}) as any;
+    assert.equal(without.passages_total, 1 - count);
+  }
+  const shown = async (file: string, words: string) => (await across(words, {active: filters({naics_codes: ["332420"]})}, origin({}, more, {file}))).notices[0].files[0].snippet;
+  assert.match(await shown(whole, "250"), /of 250 gallons/);
+  assert.match(await shown(long, "250"), /250,000/);  // an index from before the marks: found as before, and shown
+});
+
 test("across notices: a word with a symbol finds only itself, and leaves out only itself", async () => {
   for (const [typed, notices] of SYMBOLS) {
     const found = await across(typed);

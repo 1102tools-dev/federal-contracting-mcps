@@ -9,7 +9,8 @@ at any time: the next runs build it again. Nothing of it goes to Cloudflare.
                 passages are a range of ids. The text is compressed; the view passages_text reads it (unpack). That of a page also
                 has the first words of the next one, after PAGE_END
   passages_fts  the words of every passage as written (whole words, no stems), as in the Grants.gov attachments index, but for
-                those indexed_words writes otherwise: as many words, in the same order, so highlight() and snippet() stay right
+                those indexed_words writes otherwise: as many words, in the same order, so highlight() and snippet() stay right. After them
+                come number_marks: which numbers a passage has only as part of longer ones
   notice_files  every attachment of every notice, numbered as get_opportunity numbers them, with its text, if any
   notices       what each notice's bundle was when it was indexed (stamp)
   symbol_words  the words with a symbol that touches them (C++, .NET, 50%), which passages_fts has without it (symbol_words), and codes such
@@ -27,7 +28,7 @@ build takes several runs, goes on where it stopped, and is served only once ever
 By hand, as the account the job runs as: --check BUNDLES says how many texts were indexed before the reader's notes were left out
 and are still to be looked at, and --reindex-notes BUNDLES SYNC_LOCK does that (reindex_notes). --check-symbols BUNDLES and
 --fill-symbols BUNDLES SYNC_LOCK do the same for the texts whose symbol words are still to be added (fill_symbols). --check-words BUNDLES
-says how many texts were indexed before indexed_words, and --renew BUNDLES SYNC_LOCK builds the whole index anew beside the served one
+says how many texts were indexed before indexed_words or number_marks, and --renew BUNDLES SYNC_LOCK builds the whole index anew beside the served one
 (renew), which does what the other two do as well.
 """
 import argparse
@@ -390,9 +391,49 @@ def plain_characters(text: str) -> str:
 
 
 def indexed_words(words: str) -> str:
-    """What passages_fts is given for a passage's text."""
+    """The words passages_fts is given for a passage's text."""
     own, end, more = plain_characters(words).partition(PAGE_END)
     return own + end + _WORD_RUN.sub(lambda word: NEXT_PAGE + word[0], more)
+
+
+# In the words that number_marks adds; nothing else has it.
+NUMBER_MARK = "\ue001"
+# A number with commas, and its decimals. Not the end of a list such as 2026,250,300 or 52.219,252. As in sam-history/server.py.
+_GROUPED = re.compile(r"(?<![0-9])(?<![0-9][.,])([0-9]{1,3}(?:,[0-9]{3})+)(?![0-9])(?:\.[0-9]+)?")
+_FEW_DIGITS = re.compile("[0-9]{1,3}")
+
+
+def number_marks(words: str) -> set[str]:
+    """What tells a search that a passage has a number only as part of longer ones with commas (_number_marks in sam-history/server.py), so that
+    250 is not found in 250,000: with "|" for NUMBER_MARK, "|250"; and for the start and the end of a phrase, "|250|gallons" when each
+    "250 gallons" is the end of one such as 1,250 gallons, and "exceed|250|" when each "exceed 250" is the start of one. Not next to another number: tables have too many."""
+    own = words.partition(PAGE_END)[0]
+    if "," not in own or not (own := fold(plain_characters(own))) or not (grouped := [(found.start(), found.end(1), found.end()) for found in _GROUPED.finditer(own)]):
+        return set()
+    cut: set[str] = set()
+    whole: set[str] = set()
+    before, begins_inside, at = "", False, 0  # the word before, whether it begins inside a number, and the first number that may have the next word
+    for found in _WORD_RUN.finditer(own):
+        word, (start, end) = found[0], found.span()
+        while at < len(grouped) and grouped[at][2] <= start:
+            at += 1
+        first, last, stop = grouped[at] if at < len(grouped) else (end, end, end)
+        inside, ends_inside = first < start < stop, first < end < last
+        few = _FEW_DIGITS.fullmatch(word)
+        if few:
+            (cut if inside or ends_inside else whole).add(NUMBER_MARK + word)
+            if before and not before.isdigit():
+                (cut if ends_inside else whole).add(f"{before}{NUMBER_MARK}{word}{NUMBER_MARK}")
+        elif len(before) == 3 and before.isdigit() and not word.isdigit():
+            (cut if begins_inside else whole).add(f"{NUMBER_MARK}{before}{NUMBER_MARK}{word}")
+        before, begins_inside = word, inside
+    return cut - whole
+
+
+def _with_marks(words: str) -> str:
+    """All that passages_fts is given for a passage's text. A search from before the marks finds the same with them as without."""
+    marks = number_marks(words)
+    return f"{indexed_words(words)} {' '.join(sorted(marks))}" if marks else indexed_words(words)
 
 
 _HYPHEN = "[-\u00ad\u2010-\u2015\u2212]"
@@ -554,10 +595,14 @@ class _Writer:
         known = self.db.execute("SELECT value FROM meta WHERE key = 'words_next'").fetchone()
         self.db.execute("INSERT OR IGNORE INTO words_left SELECT id FROM texts WHERE id >= ?", (int(known[0]) if known else 0,))
         self.db.execute("DELETE FROM words_left WHERE text NOT IN (SELECT id FROM texts)")
+        # The texts from marks_from on have their number_marks. When code from before them has added some since, those start anew from here.
+        known = dict(self.db.execute("SELECT key, value FROM meta WHERE key IN ('marks_from', 'marks_next')"))
+        self.marks_from = int(known["marks_from"]) if known.get("marks_next") == str(self.next_text) else self.next_text
+        self.db.execute("INSERT OR REPLACE INTO meta VALUES ('marks_from', ?)", (str(self.marks_from),))
         self._numbered()
 
     def _numbered(self) -> None:
-        self.db.execute("INSERT OR REPLACE INTO meta VALUES ('symbols_next', ?), ('words_next', ?)", (str(self.next_text),) * 2)
+        self.db.execute("INSERT OR REPLACE INTO meta VALUES ('symbols_next', ?), ('words_next', ?), ('marks_next', ?)", (str(self.next_text),) * 3)
 
     def text_id(self, text: str) -> int:
         digest = _digest(text)
@@ -571,7 +616,7 @@ class _Writer:
                 raise ValueError(f"a text of {len(text)} characters has too many passages")
             rowid = number * PER_TEXT + count - 1
             self.db.execute("INSERT INTO passages VALUES (?, ?, ?, ?, ?)", (rowid, page, at, own, pack(words)))
-            self.db.execute("INSERT INTO passages_fts (rowid, text) VALUES (?, ?)", (rowid, indexed_words(words)))
+            self.db.execute("INSERT INTO passages_fts (rowid, text) VALUES (?, ?)", (rowid, _with_marks(words)))
             self._add_symbols(rowid, words)
         self.db.execute("INSERT INTO texts VALUES (?, ?, ?, ?)", (number, digest, units(text), count))
         self._numbered()
@@ -596,7 +641,8 @@ class _Writer:
     def drop(self, number: int) -> None:
         among = (number * PER_TEXT, (number + 1) * PER_TEXT)
         # The index has to be told the words it was given.
-        given = (lambda words: words) if self.db.execute("SELECT 1 FROM words_left WHERE text = ?", (number,)).fetchone() else indexed_words
+        given = ((lambda words: words) if self.db.execute("SELECT 1 FROM words_left WHERE text = ?", (number,)).fetchone()
+                 else _with_marks if number >= self.marks_from else indexed_words)
         for passage, words in self.db.execute("SELECT id, text FROM passages_text WHERE id >= ? AND id < ?", among).fetchall():
             self.db.executemany("DELETE FROM symbol_words WHERE word = ? AND passage = ?",
                                 [(word, passage) for word in _symbol_rows(words)])
@@ -934,12 +980,13 @@ RENEW_GAP = 1_000_000  # between the numbers of the served index's texts and the
 
 
 def words_left(path: Path) -> int:
-    """How many texts were indexed by code from before indexed_words."""
+    """How many texts were indexed by code from before indexed_words or number_marks."""
     with contextlib.closing(connect(path)) as db:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE name = 'words_left'").fetchone():
             return db.execute("SELECT count(*) FROM texts").fetchone()[0]
-        known = int(dict(db.execute("SELECT key, value FROM meta")).get("words_next", 0))
-        return db.execute("SELECT count(*) FROM texts WHERE id >= ? OR id IN (SELECT text FROM words_left)", (known,)).fetchone()[0]
+        meta = dict(db.execute("SELECT key, value FROM meta"))
+        first, known = int(meta.get("marks_from", 0)), min(int(meta.get(key, 0)) for key in ("words_next", "marks_next"))
+        return db.execute("SELECT count(*) FROM texts WHERE id < ? OR id >= ? OR id IN (SELECT text FROM words_left)", (first, known)).fetchone()[0]
 
 
 def renew(bundles: Path, *, budget_s: float, stop: Callable[[], bool] = lambda: False) -> tuple[str, int]:

@@ -68,9 +68,10 @@ class Served:
         try:
             db.execute("INSERT INTO passages_fts (passages_fts) VALUES ('integrity-check')")
             old = {number for number, in db.execute("SELECT text FROM words_left")}
+            marked = int(db.execute("SELECT value FROM meta WHERE key = 'marks_from'").fetchone()[0])
             db.execute(f"CREATE VIRTUAL TABLE temp.again USING fts5(text, content='', tokenize='{index.TOKENIZER}')")
             for number, words in db.execute("SELECT id, text FROM passages_text").fetchall():
-                db.execute("INSERT INTO again (rowid, text) VALUES (?, ?)", (number, words if number >> 16 in old else index.indexed_words(words)))
+                db.execute("INSERT INTO again (rowid, text) VALUES (?, ?)", (number, words if number >> 16 in old else index._with_marks(words) if number >> 16 >= marked else index.indexed_words(words)))
             held = []
             for name, schema in (("passages_fts", "main"), ("again", "temp")):
                 db.execute(f"CREATE VIRTUAL TABLE temp.{name}_words USING fts5vocab({schema}, {name}, instance)")
@@ -802,6 +803,71 @@ def test_an_index_from_older_code_is_kept_in_step_and_then_built_anew(served, mo
     assert not served.live.exists()
 
 
+def test_what_a_page_has_only_as_part_of_longer_numbers():
+    marks = lambda text: {mark.replace(index.NUMBER_MARK, "|") for mark in index.number_marks(text)}
+    assert marks("Up to $1,250,000 per year") == {"|1", "|250", "|000", "to|1|", "|000|per"}
+    assert marks("1,250 gallons") == {"|1", "|250", "|250|gallons"} and marks("1,250 gallons and 250 drums") == {"|1", "|250|gallons"}
+    assert marks("1,250 gallons or 250 gallons") == {"|1"} and marks("675,008.12 in") == {"|675", "|008", "|12"}
+    for none in ("250 gallons", "250, 300 and 400", "2026,250,300", "52.219,252", "1,2500", "no number, no mark", f"none{index.PAGE_END}1,250 gallons"):
+        assert marks(none) == set(), none
+    assert marks("\uff11,250 Caf\u00e9") == {"|1", "|250", "|250|cafe"}
+
+
+def unmarked(served):
+    """The index as code from before number_marks made it."""
+    db = index.connect(served.live, write=True)
+    db.create_function("words", 1, index.indexed_words)
+    db.executescript("INSERT INTO passages_fts (passages_fts) VALUES ('delete-all'); INSERT INTO passages_fts (rowid, text) SELECT id, words(text) FROM passages_text;"
+                     "DELETE FROM meta WHERE key IN ('marks_from', 'marks_next')")
+    db.close()
+
+
+def test_an_index_from_before_the_number_marks_is_kept_in_step_and_then_built_anew(served, server, monkeypatch):
+    monkeypatch.setattr(index, "REINDEX_PAUSE_SECONDS", 0)
+    for notice, text in ((A, "The ceiling is 250,000 dollars. " + FI), (B, "It holds 250 gallons."), (C, "Tanks of 1,250 gallons.")):
+        served.put(notice, ("a.txt", text))
+    served.update()
+
+    def found(words):
+        [answer] = server._run_index_sync([("SELECT DISTINCT nf.notice_id AS n FROM passages_fts JOIN notice_files nf ON nf.text_id = passages_fts.rowid >> 16 WHERE passages_fts MATCH ? ORDER BY 1", [words])], False)
+        return "".join(row["n"][0] for row in answer["results"])
+
+    asked = ['"250"', '"250 000"', '"ceiling is 250 000 dollars"', '"250 gallons"', '"is 250"', '"000"', '"gallons" AND ("250")', '"specifications"', '"250"*']
+    new, before = ["b", "a", "a", "b", "", "", "b", "a", "abc"], ["abc", "a", "a", "bc", "a", "a", "bc", "a", "abc"]
+    assert [found(words) for words in asked] == new and index.words_left(served.live) == 0
+    conn = server._index_connection()
+    try:  # of pages found before, a number is not asked again
+        asks = lambda *queries: [query for _, [query] in server._widened(conn, [(" MATCH ", [query]) for query in queries])[0]]
+        assert asks('"250"', '"250" ', '("250" OR "gallons") ') == ['("250" NOT "\ue001250")', '"250" ', '("250" OR "gallons") ']
+        assert asks('"holds 250"', '"dollars"', 'NEAR("250" "is", 20)') == ['"holds 250"', '"dollars"', 'NEAR("250" "is", 20)']
+    finally:
+        conn.close()
+    # The query of a server from before the marks finds the same with them as without.
+    plain = [[notice[0] for notice, _ in served.find(words)] for words in asked]
+    assert plain == [list(one) for one in before]
+    unmarked(served)
+    assert [found(words) for words in asked] == before and index.words_left(served.live) == 3
+
+    # An ordinary run marks what it adds, and takes the others out by the words they were indexed with.
+    served.drop(C)
+    served.put(D, ("d.txt", "Pay 7,250 dollars."))
+    served.update()
+    assert index.words_left(served.live) == 2 and found('"250"') == "ab" and found('"7 250"') == "d"
+    served.check()
+    assert index.renew(served.path, budget_s=60)[1] == 0 and index.words_left(served.live) == 0 and found('"250"') == "b"
+    served.check()
+
+    # Code from before the marks adds one to such an index: all is to be built anew.
+    db = index.connect(served.live, write=True)
+    db.execute("UPDATE meta SET value = value - 1 WHERE key = 'marks_next'")
+    db.close()
+    assert index.words_left(served.live) == 1
+    served.drop(D)
+    served.update()
+    assert index.words_left(served.live) == 2 and found('"250"') == "b"
+    assert index.renew(served.path, budget_s=60)[1] == 0 and index.words_left(served.live) == 0
+
+
 def test_a_text_that_older_code_added_to_a_new_index_is_known(served):
     served.put(A, ("a.txt", FI))
     served.update()
@@ -860,7 +926,7 @@ SPANS = "SELECT p.page, p.at, match_spans(highlight(passages_fts, 0, '[1102tools
 
 
 def test_the_server_knows_what_the_index_does_to_words(server):
-    assert (server.PAGE_END, server.NEXT_PAGE, server.JOINED, server.NEXT_WORDS) == (index.PAGE_END, index.NEXT_PAGE, index.JOINED, index.NEXT_WORDS)
+    assert (server.PAGE_END, server.NEXT_PAGE, server.JOINED, server.NEXT_WORDS, server.NUMBER_MARK, server._GROUPED) == (index.PAGE_END, index.NEXT_PAGE, index.JOINED, index.NEXT_WORDS, index.NUMBER_MARK, index._GROUPED)
     every = [chr(code) for code in range(0x20, 0x1E000) if not 0xD800 <= code < 0xE000]
     assert [server._plain_characters("a" + one) for one in every] == [index.plain_characters("a" + one) for one in every]
 

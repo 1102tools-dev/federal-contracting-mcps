@@ -53,13 +53,16 @@ interface How {
   joins?: string[];
   /** The number is a whole one: 675,008.12 is not in 2,675,008.12. */
   number?: true;
+  /** A number without commas, not to be found as part of one with them: 250 is not in 250,000 or 1,250. */
+  group?: true;
 }
 export interface Terms {
   /** Each word or phrase as typed, and its FTS5 query. A caller may widen a query with spellings of its own: '("a" OR "b")'.
    * The index knows no symbols: with `symbols`, a passage its query finds has the term only if the server says so. */
   words: {word: string; match: string; quoted: boolean; symbols: boolean; how: How}[];
-  /** What to leave out, as typed, one query for all of it without symbols, and what has symbols. */
-  without: {words: string[]; match: string | null; symbols: {match: string; how: How}[]} | null;
+  /** What to leave out, as typed, one query for all of it without symbols, what has symbols, and the rest one by one when some of it
+   * has how.group. */
+  without: {words: string[]; match: string | null; symbols: {match: string; how: How}[]; plain?: {match: string; how: How}[]} | null;
   /** Symbols that are not looked for, with what they were typed in. */
   ignored: {symbols: string; typed: string}[];
 }
@@ -73,6 +76,13 @@ const OTHER_SYMBOLS = /[^\P{S}+$`\u00b4\u00a8]|[\u00a7\u00b6\u2030]/gu;
 const SHORT_CODE = /^[^\p{L}\p{N}]*(?:\d{1,2}\s*(\()\s*\p{L}\s*\)|\p{L}-\d{1,4}\p{L}?)[^\p{L}\p{N}]*$/u;
 /** A number with commas. */
 const LONG_NUMBER = /(?<!\d)\d{1,3}(?:,\d{3})+(?!\d)/;
+
+/** Whether a word or phrase begins or ends with a number that can be part of one with commas: at its end one to three digits, before a
+ * comma or after one, and at its start three. The numbers of 52.212-4, 800-171 or 1/2 are not looked at. */
+function hasGroup(raw: string): boolean {
+  const typed = raw.split(/\s+/).map(part => part.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "")).filter(Boolean);
+  return (/^\d{3}(?:\.\d+)?$/.test(typed[0]) || /^\d{1,3}$/.test(typed.at(-1)!)) && !typed.some(part => /^\d+\/\d+$/.test(part));
+}
 
 /** What stands before, between or after words, as How has it. */
 function gapOf(typed: string, first: boolean, last: boolean): string {
@@ -123,9 +133,10 @@ export function attachmentTerms(keywords: string, {plurals = false} = {}): Terms
     const joins = code ? (code[1] ? ["", "(", ")"] : ["", "-", ""]) : undefined;
     const number = LONG_NUMBER.test(raw);
     const symbols = signs || Boolean(joins) || number;
+    const group = !symbols && !star && hasGroup(raw);
     const last = text.match(/\S+$/)![0];
     const forms = plurals && !star && !gaps.at(-1) ? endings(last) : [last];
-    const how: How = {words: [...text.split(" ").slice(0, -1).map(word => [word]), forms].map(all => all.map(word => word.normalize("NFC"))), gaps, star, ...(joins ? {joins} : {}), ...(number ? {number} : {})};
+    const how: How = {words: [...text.split(" ").slice(0, -1).map(word => [word]), forms].map(all => all.map(word => word.normalize("NFC"))), gaps, star, ...(joins ? {joins} : {}), ...(number ? {number} : {}), ...(group ? {group} : {})};
     const match = star ? `"${text}"*` : anyOf(forms.map(form => `"${text.slice(0, -last.length)}${form}"`));
     // Shown as typed, without what surrounds it: 52.212-4, not 52 212 4.
     const word = gaps[0] + raw.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}\p{M}]+$/gu, "").replace(/\s+/g, " ") + (code?.[1] ? ")" : gaps.at(-1)) + (star ? "*" : "");
@@ -137,12 +148,15 @@ export function attachmentTerms(keywords: string, {plurals = false} = {}): Terms
     not = false;
   }
   if (!words.size) throw new ToolError(without.size ? "keywords only says what to leave out. Add at least one word to look for, e.g. cybersecurity -hardware." : "keywords has no searchable words.");
-  const out = [...without.values()], plain = out.filter(({symbols}) => !symbols).map(({match}) => match);
+  const out = [...without.values()], plain = out.filter(({symbols}) => !symbols).map(({match, how}) => ({match, how}));
   return {words: [...words].map(([word, term]) => ({word, ...term})), ignored,
-    without: out.length ? {words: [...without.keys()], match: plain.length ? anyOf(plain) : null, symbols: out.filter(({symbols}) => symbols).map(({match, how}) => ({match, how}))} : null};
+    without: out.length ? {words: [...without.keys()], match: plain.length ? anyOf(plain.map(({match}) => match)) : null, symbols: out.filter(({symbols}) => symbols).map(({match, how}) => ({match, how})), ...(plain.some(({how}) => how.group) ? {plain} : {})} : null};
 }
 
 const anyOf = (matches: string[]): string => (matches.length > 1 ? `(${matches.join(" OR ")})` : matches[0]);
+/** A query for pages another query has found. The space at its end tells the server (_widened) not to ask of each again whether its numbers are only
+ * parts of longer ones, which takes as long as the rest. */
+const ofFound = (match: string): string => `${match} `;
 const allOf = (matches: string[]): string => matches.map(match => `(${match})`).join(" AND ");
 
 // ---------- asking ----------
@@ -364,9 +378,11 @@ export async function insideShared(db: Database | undefined, asked: InsideAsked 
 /** Looks in the attachments of the notices `scope` selects. `order` gives those to show, first to last, from the answers to `more`. */
 async function lookInside(db: Database, {terms, perFile = 20, most = 60}: InsideAsked, scope: {sql: string; params: unknown[]}, order: (more: {results: Row[]}[]) => string[], more: Statement[] = []): Promise<{updated: string | null; of: (notice: string) => Inside}> {
   if (terms.words.length > MAX_INSIDE_WORDS) throw new RangeError(`at most ${MAX_INSIDE_WORDS} words can be looked for inside notices`);
-  // One search for each word, then those for what to leave out: together, but for what has symbols.
-  const {match: plain = null, symbols: signed = []} = terms.without ?? {};
-  const looks: {match: string; hows?: How[]}[] = [...terms.words.map(({match, symbols, how}) => ({match, ...(symbols ? {hows: [how]} : {})})),
+  // One search for each word, then those for what to leave out: together, but for what has symbols. A number is looked for in the pages
+  // themselves, which tell where it is part of a longer one.
+  const {match = null, symbols = [], plain: each} = terms.without ?? {};
+  const plain = each ? null : match, signed = [...symbols, ...(each ?? [])];
+  const looks: {match: string; hows?: How[]}[] = [...terms.words.map(({match, symbols, how}) => ({match, ...(symbols || how.group ? {hows: [how]} : {})})),
     ...(plain ? [{match: plain}] : []), ...(signed.length ? [{match: anyOf(signed.map(({match}) => match)), hows: signed.map(({how}) => how)}] : [])];
   const answers = await db.batch!([
     db.prepare(META).bind(),
@@ -770,7 +786,7 @@ export async function acrossNotices(db: Database | undefined, asked: {terms: Ter
       FROM (SELECT 1) LEFT JOIN listed ON` : `
       FROM listed WHERE`} place = 1 OR (place > ? AND place <= ?) ORDER BY place`;
     const params = [...(exact?.params ?? [...wanted.params, ...passingParams]), rankedPages, ...(signed ? everyParams : [all]), rankedPages + 1,
-      ...(signed ? [hows, ...everyParams] : [all, ...(several ? [`NEAR(${matches.join(" ")}, ${R.near})`] : [])]), comparedPages, signed ? hows : any,
+      ...(signed ? [hows, ...everyParams] : [all, ...(several ? [`NEAR(${matches.join(" ")}, ${R.near})`] : [])]), comparedPages, signed ? hows : ofFound(any),
       ...said.map(() => JSON.stringify(signed ? terms.words.map(({match, symbols, how}) => [match, symbols ? JSON.stringify([how]) : null]) : matches)), offset, offset + limit];
     return {sql, params};
   };
@@ -805,6 +821,8 @@ export async function acrossNotices(db: Database | undefined, asked: {terms: Ter
 
     const plain = wantedSql(terms, ` AND ${text("passages_fts.rowid")} IN (SELECT t FROM listed)`);
     const again = steps ? symbolSteps(terms, table, {texts: "listed"}) : {params: plain.params, sql: `wanted(t) AS MATERIALIZED (${plain.sql})`};
+    // A page can have a number by itself and in a longer one: it is shown where it is by itself.
+    const numbered = terms.words.some(({how}) => how.group), snippet = `snippet(passages_fts, 0, '', '', '${CUT}', ${SNIPPET_WORDS})`;
     const {results: files} = await db.prepare(`
       WITH chosen(n, id) AS MATERIALIZED (SELECT value ->> 0, value ->> 1 FROM json_each(?)),
         listed(n, t, file) AS MATERIALIZED (SELECT nf.notice_id, nf.text_id, min(nf.file) FROM chosen c CROSS JOIN notice_files nf ON nf.notice_id = c.n WHERE nf.text_id IS NOT NULL GROUP BY 1, 2),
@@ -816,11 +834,11 @@ export async function acrossNotices(db: Database | undefined, asked: {terms: Ter
         placed(n, file, id, pages, k) AS MATERIALIZED (SELECT l.n, l.file, CASE WHEN ${text("c.id")} = b.t THEN c.id ELSE b.id END, b.pages, row_number() OVER (PARTITION BY l.n ORDER BY coalesce(${text("c.id")} = b.t, 0) DESC, b.s, l.file)
           FROM best b CROSS JOIN listed l ON l.t = b.t CROSS JOIN chosen c ON c.n = l.n WHERE b.k = 1),
         shown(id, snip) AS MATERIALIZED (${signed ? `SELECT i.id, exact_snippet(q.packed, ?, '', '', '${CUT}', ${SNIPPET_WORDS}) FROM (SELECT DISTINCT id FROM placed WHERE k <= ?) i CROSS JOIN passages q ON q.id = i.id`
-          : `SELECT p.id, snippet(passages_fts, 0, '', '', '${CUT}', ${SNIPPET_WORDS}) FROM ${pagesOf("(SELECT DISTINCT id FROM placed WHERE k <= ?) p")} WHERE passages_fts MATCH ?`})
+          : `SELECT p.id, ${numbered ? `coalesce(nullif(exact_snippet((SELECT q.packed FROM passages q WHERE q.id = p.id), ?, '', '', '${CUT}', ${SNIPPET_WORDS}), ''), ${snippet})` : snippet} FROM ${pagesOf("(SELECT DISTINCT id FROM placed WHERE k <= ?) p")} WHERE passages_fts MATCH ?`})
       SELECT p.n AS notice_id, p.file, p.pages, f.filename, f.status, f.chars, s.snip, q.page, q.at, CASE WHEN s.id IS NOT NULL THEN unpack(q.packed) END AS text
       FROM placed p CROSS JOIN notice_files f ON f.notice_id = p.n AND f.file = p.file LEFT JOIN shown s ON s.id = p.id AND p.k <= ? LEFT JOIN passages q ON q.id = s.id
       ORDER BY p.n, p.k`)
-      .bind(JSON.stringify(results.map(({notice_id, id}) => [notice_id, id])), ...again.params, ...(signed ? [hows, ...(unsigned.length ? [anyOf(unsigned)] : []), hows, filesShown] : [any, filesShown, any]), filesShown).all<Row>();
+      .bind(JSON.stringify(results.map(({notice_id, id}) => [notice_id, id])), ...again.params, ...(signed ? [hows, ...(unsigned.length ? [anyOf(unsigned)] : []), hows, filesShown] : [any, ...(numbered ? [hows] : []), filesShown, ofFound(any)]), filesShown).all<Row>();
     return {...answer, notices: results.flatMap((found): AcrossNotice[] => {
       const its = files.filter(({notice_id}) => notice_id === found.notice_id);
       // Here every page of a file was looked at: one of those not looked at before can have what is to be left out.

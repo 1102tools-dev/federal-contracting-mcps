@@ -31,13 +31,15 @@ function wording(marked: string): string {
 
 /** _Term and the exact_ functions in deploy/origin/sam-history/server.py, for texts without accents. Tests of the server's own, asked by the
  * Worker, are in tests/test_sam_across_notices_origin.py. */
-const places = (text: string, hows: unknown): [from: number, to: number, which: number][] => JSON.parse(String(hows)).flatMap(({words, gaps, star}: any, which: number) => {
+const places = (text: string, hows: unknown): [from: number, to: number, which: number][] => JSON.parse(String(hows)).flatMap(({words, gaps, star, group}: any, which: number) => {
   const escaped = (part: string) => part.replace(/[$+.]/g, "\\$&");
   const gap = (part: string) => part.replace(/(.)\1*/g, (run, sign) => (sign === " " ? "[\\W_]*" : sign === "&" ? "\\s*&\\s*" : sign === "." ? "(?<![a-z\\d.])\\." : `(?<!${escaped(sign)})${escaped(run)}(?!${escaped(sign)})`));
   const signs = gaps.some((part: string) => part.trim());
   const find = words.map((forms: string[], i: number) => `${i ? (gaps[i].trim() ? gap(gaps[i]) : "[\\W_]+") : gaps[0] ? gap(gaps[0]) : `(?<![a-z\\d])${signs && /^\d/.test(forms[0]) ? "(?<!\\d[.,])" : ""}`}(?:${forms.join("|")})`).join("")
     + (gaps.at(-1) ? gap(gaps.at(-1)) : star ? "[a-z\\d]*" : `(?![a-z\\d])${signs && /\d$/.test(words.at(-1)[0]) ? "(?!,\\d{3})" : ""}`);
-  return [...text.matchAll(new RegExp(find, "gi"))].map(({0: match, index}) => [index, index + match.length, which]);
+  const long = group ? [...text.matchAll(/(?<!\d)(?<!\d[.,])(\d{1,3}(?:,\d{3})+)(?!\d)(?:\.\d+)?/g)].map(({0: all, 1: whole, index}) => [index, index + whole.length, index + all.length]) : [];
+  return [...text.matchAll(new RegExp(find, "gi"))].map(({0: match, index}) => [index, index + match.length, which])
+    .filter(([from, to]) => !long.some(([start, end, last]) => (start < from && from < last) || (start < to && to < end)));
 }).sort((a: number[], b: number[]) => a[0] - b[0]);
 /** _symbol_keys there: which words of symbol_words to read for a term. */
 const keys = (hows: string, bit: (i: number) => number) => JSON.parse(hows).flatMap(({words, gaps, star}: any, i: number) => {
@@ -60,7 +62,9 @@ const SIGNED: Record<string, (...args: any[]) => string | number | null> = {
     return has.length ? JSON.stringify([has.length, Number(new Set(has.map(([, , which]) => which)).size === JSON.parse(hows).length)]) : null;
   },
   exact_snippet: (packed, hows, open, close, cut) => {
-    const text = unpacked(packed), [from, to] = places(text, hows)[0];
+    const text = unpacked(packed), [first] = places(text, hows);
+    if (!first) return "";
+    const [from, to] = first;
     return `${from > 60 ? cut : ""}${text.slice(from > 60 ? from - 60 : 0, from)}${open}${text.slice(from, to)}${close}${text.slice(to, to + 60)}${to + 60 < text.length ? cut : ""}`;
   },
 };
