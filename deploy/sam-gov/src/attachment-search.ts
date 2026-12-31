@@ -1,6 +1,6 @@
 // Searches of attachment text, in the index the origin server keeps (deploy/origin/sam_attachments_index.py).
-// insideNotice looks in one notice's attachments (search_attachments in tools.ts) and acrossNotices, not used by any tool yet,
-// in those of every notice that passes the filters.
+// For search_attachments in tools.ts: insideNotice looks in one notice's attachments and acrossNotices in those of every notice
+// that passes the filters.
 // The index has no copy on Cloudflare: while the origin server cannot answer, a search answers {state: "unavailable"}.
 import {boxHealth, noticesOriginEnabled} from "./box-first.ts";
 import {ToolError, type Database} from "./public-types.ts";
@@ -23,6 +23,9 @@ const [OPEN_MARK, CLOSE_MARK] = MARKS;
 
 /** What a tool says when a search is "unavailable", worded as Grants.gov's (searchFailed in deploy/grants-gov/src/attachments.ts). */
 export const ATTACHMENT_SEARCH_UNAVAILABLE = "Attachment search is unavailable right now. Try again shortly. search_opportunities still works, and get_opportunity still opens a notice's attachments.";
+
+/** What it says when a search across notices takes too long. A filter is no help: pages of every notice are weighed (RANKING). */
+export const ATTACHMENT_SEARCH_TOO_LONG = "This search did not finish in time, which can happen when the words are in very many attachments. Search for a phrase in double quotes, or for fewer and less common words. search_opportunities still works.";
 
 /** The index, or undefined when there is none to ask now. */
 export function attachmentIndexDb(env: BoxEnv, headers?: Record<string, string>): Database | undefined {
@@ -368,6 +371,8 @@ export interface Across {
   apart_left_out: number;
   /** "newest": too many pages have the words for a ranking to mean anything, so notices are by posted date. */
   order: "best" | "newest";
+  /** With no notices: whether an attachment has the words all the same, of a notice the filters leave out. */
+  elsewhere: boolean;
   notices: AcrossNotice[];
 }
 
@@ -416,7 +421,7 @@ const RANKING = {
 };
 
 /** Words and phrases looked for in one call: each is several searches. */
-const MAX_ACROSS_WORDS = 10;
+export const MAX_ACROSS_WORDS = 10;
 
 /** Notices with a file that has every word and phrase (at most MAX_ACROSS_WORDS, as attachmentTerms gives them), one result for
  * each, best first. A minus leaves out files that have the word; another file of the same notice may still match. `active` and
@@ -503,8 +508,11 @@ export async function acrossNotices(db: Database | undefined, asked: {terms: Ter
     const index_updated_at = updatedAt(meta.results);
     // The first of all comes with every page of results, for the totals; those left out have their place after the others.
     const [first] = rows;
-    if (!first) return {index_updated_at, total: 0, repeats: 0, apart_left_out: 0, order: "best", notices: []};
-    const answer = {index_updated_at, total: first.total, repeats: first.repeats, apart_left_out: first.left_out, order: first.ranks ? "best" as const : "newest" as const};
+    if (!first) {
+      const {results: [held]} = await db.prepare(`SELECT EXISTS (${wanted.sql}) AS elsewhere`).bind(...wanted.params).all<Row>();
+      return {index_updated_at, total: 0, repeats: 0, apart_left_out: 0, order: "best", elsewhere: Boolean(held.elsewhere), notices: []};
+    }
+    const answer = {index_updated_at, total: first.total, repeats: first.repeats, apart_left_out: first.left_out, order: first.ranks ? "best" as const : "newest" as const, elsewhere: false};
     const results = rows.filter(({place, far}) => place > offset && place <= offset + limit && !far);
     if (!results.length) return {...answer, notices: []};
 
