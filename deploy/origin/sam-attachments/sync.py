@@ -395,6 +395,30 @@ def repair_reread(ctx: "RunContext", deadline: float) -> None:
           f"read again {st['read_again']}, put back {st['put_back']}", flush=True)
 
 
+def reread_rtf_codes(ctx: "RunContext", deadline: float) -> None:
+    """Reads again the RTF files whose stored text is the file itself (RTF_CODES), from that text: its hash says it is the
+    whole file, so nothing is downloaded. All else is as for any file read again: the older text is kept (save_previous),
+    the bundles are rebuilt. One whose older text stays is not tried again."""
+    conn = ctx.conn
+    for sha, name in conn.execute("SELECT sha256, filename FROM blobs WHERE ext = '.rtf' AND COALESCE(extractor_version, 1) < ? "
+                                  "AND repair IS NULL", (READERS[".rtf"],)).fetchall():
+        if time.time() > deadline or queue_is_quiet():
+            break
+        text = _blob_text(_blob_row(conn, sha))
+        if not text.startswith(RTF_CODES):
+            continue
+        data = next((data for data in (text.encode(code, "ignore") for code in ("utf-8", "cp1252", "latin-1"))
+                     if hashlib.sha256(data).hexdigest() == sha), None)
+        if data is None:
+            continue  # it waits for its download (reread_notice)
+        conn.execute("UPDATE blobs SET tried=NULL, reread=NULL WHERE sha256=?", (sha,))
+        extract_items(ctx, [(name, data)], [])
+        conn.execute("UPDATE blobs SET repair='same' WHERE sha256=? AND reread='kept_old'", (sha,))
+        conn.commit()
+        row = _blob_row(conn, sha)
+        print(f"  [REREAD] {sha[:12]} was stored as RTF codes ({len(text):,} characters): now {row[0] or 0:,} characters, {row[3]}", flush=True)
+
+
 def repair_status(conn: sqlite3.Connection) -> dict:
     """What repair_reread has done, in distinct files, and how many it has still to look at."""
     ended = dict(conn.execute("SELECT repair, COUNT(*) FROM blobs WHERE repair IS NOT NULL GROUP BY repair"))
@@ -1730,6 +1754,9 @@ def lost_wording(old: str, new: str, pdf: bool = False) -> str | None:
     return f"{len(missing)} of {len(words)} words" if len(missing) > share * len(words) else None
 
 
+RTF_CODES = "{\\rtf"  # how a text starts that is the RTF file itself, as stored before EXTRACTOR_VERSION 2
+
+
 def is_worse(old: str, new: str, status: str, pdf: bool) -> str | None:
     """Why a new reading (its text and status) is worse than the older text, or None: it failed, is empty or lacks wording."""
     if not old:
@@ -1738,6 +1765,8 @@ def is_worse(old: str, new: str, status: str, pdf: bool) -> str | None:
         return None  # there is nothing to lose
     if status not in WHOLE and not (pdf and status in PDF_PARTLY) or not new.strip():
         return status
+    if old.startswith(RTF_CODES):
+        return None  # codes of the format, not wording
     lost = lost_wording(old, new, pdf)
     return f"it lacks {lost}" if lost else None
 
@@ -3499,6 +3528,7 @@ def fix_stored_text(ctx: RunContext) -> None:
         undo_reread(ctx, deadline)
     if REREAD_MODE != "undo":
         maintenance_step("repair", repair_reread, ctx, deadline)
+        maintenance_step("RTF codes", reread_rtf_codes, ctx, deadline)
     (undo_retouch if RETOUCH_MODE == "undo" else retouch_stored)(ctx, deadline)
     # Not while files are left to correct: a bundle would be rebuilt once for each.
     if time.time() <= deadline:

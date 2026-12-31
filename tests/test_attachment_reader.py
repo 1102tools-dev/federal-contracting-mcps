@@ -262,6 +262,64 @@ def test_struck_and_deleted_wording_in_rtf_is_left_out(marked, expected) -> None
     assert "Struck-out" not in sam(rb"{\rtf1\ansi Due {\strike0 July} 3}", "a.rtf").text
 
 
+# As Word writes it: font and style tables, a header, a run for every edit (so words are split), codes at the end.
+WORD_RTF = (rb"""{\rtf1\adeflang1025\ansi\ansicpg1252\uc1\adeff0\deff0\stshfdbch31505{\fonttbl{\f0\fbidi \froman\fcharset0\fprq2{\*\panose 02020603050405020304}Times New Roman;}
+{\f3\fbidi \froman\fcharset2\fprq2 Symbol;}}{\colortbl;\red0\green0\blue0;}{\stylesheet{\ql \li0\ri0 \snext0 Normal;}{\*\cs10 \additive Default Paragraph Font;}}
+{\*\rsidtbl \rsid8334448}{\*\generator Microsoft Word 16.0;}{\info{\title Vendor questions}{\author A. Person}}\paperw12240
+{\header \pard\plain {\rtlch\fcs1 \af0 \ltrch\fcs0 \insrsid1 Page header}\par}{\footer Page {\field{\*\fldinst PAGE}{\fldrslt 1}}\par}
+\pard\plain \ltrpar\ql {\rtlch\fcs1 \af0 \ltrch\fcs0 \insrsid8334448 \hich\af31506\dbch\af31505\loch\f31506 3. Incumbent: Is this requirem}{\rtlch\fcs1 \af0 \ltrch\fcs0 \insrsid8334448
+\hich\af31506\dbch\af31505\loch\f31506 ent currently performed under contract?}{\rtlch\fcs1 \af0 \ltrch\fcs0 \insrsid1
+\par The contractor\rquote s caf\'e9 \u8212\'97 open \u8220"daily\u8221".
+\par }\trowd\cellx100\cellx200 \pard\intbl {CLIN\cell Price\cell }{\row }\trowd \pard\intbl {0001\cell $5\cell }{\row }\pard
+{\*\shppict{\pict{\*\picprop}\pngblip 89504e470d0a1a0a}}{\nonshppict{\pict\wmetafile8 0100090000}}{\object\objemb{\*\objclass Package}{\*\objdata 0105}{\result {\pict 01}}}
+See {\field{\*\fldinst { HYPERLINK "https://example.gov" }}{\fldrslt {\ul the site}}} for \{details\}.\par
+{\*\themedata 504b030414}{\*\datastore 0105000002}}""")
+
+
+@pytest.mark.parametrize("read", [sam, grants])
+def test_a_word_rtf_file_is_read_as_its_wording(read) -> None:
+    assert read(WORD_RTF, "Vendor Questions.rtf")[:4] == (
+        "3. Incumbent: Is this requirement currently performed under contract?\nThe contractor\u2019s caf\u00e9 \u2014 open \u201cdaily\u201d.\n"
+        "CLIN | Price |\n0001 | $5 |\nSee the site for {details}.", 0, 0, "ok")
+
+
+@pytest.mark.parametrize("codes, expected", [
+    (rb"Go \u-10179?\u-8704? now", "Go \U0001f600 now"),  # a character past U+FFFF, in two halves
+    (rb"Half \u-10179? now", "Half \ufffd now"),
+    (rb"\uc2 A \u8212\'81\'5cB", "A \u2014B"),
+    (rb"\ansicpg932 \'93\'fa\'96{\'7b}", "\u65e5\u672c"),
+    (rb"\ansicpg932 \'83X \'83\'58", "\u30b9 \u30b9"),  # the second byte written as itself
+    (rb"\ansicpg99999 caf\'e9", "caf\u00e9"),
+    (rb"A {\pict\wmetafile8\bin6 {{}\a{}B", "A B"),  # bytes of data, with braces that are none
+    (rb"A \bin-4 B", "A B"),
+])
+def test_characters_and_data_in_rtf(codes, expected) -> None:
+    for read in (sam, grants):
+        assert read(rb"{\rtf1\ansi " + codes + b"}", "a.rtf")[:4] == (expected, 0, 0, "ok")
+
+
+def test_text_boxes_in_rtf_are_read_after_their_paragraph_or_row() -> None:
+    def box(words: bytes) -> bytes:
+        return (rb"{\shp{\*\shpinst\shpleft1{\sp{\sn pib}{\sv {\pict 0102}}}{\shptxt \pard " + words + rb"\par}}"
+                rb"{\shprslt{\*\do\dptxbx{\dptxbxtext " + words + rb"\par}}}}")
+
+    body = (rb"{\rtf1\ansi{\header " + box(b"Page 6") + rb"}The due " + box(b"2. NOTICE DATE") + rb"date is May 4.\par A\cell " + box(rb"x\cell y\cell\row")
+            + rb"B\cell\row Last " + box(rb"In {\strike no}one") + rb"line}")
+    text = sam(body, "a.rtf").text
+    assert text == f"{reader.STRUCK_FILE}\nThe due date is May 4.\n2. NOTICE DATE\nA | B |\nx | y |\nLast line\nIn one"
+    assert grants(body, "a.rtf").text == "The due date is May 4.\nA | B |\nLast line"
+    assert sam(rb"{\rtf1\ansi Cut {\shp{\*\shpinst{\shptxt off", "a.rtf").text == "Cut\noff"
+
+
+def test_only_rtf_is_read_as_rtf() -> None:
+    codes = "How to write {\\rtf1\\ansi \\b bold}\nin a file\n"
+    for read in (sam, grants):
+        assert read(codes.encode(), "a.txt").text.strip() == codes.strip()
+        assert read(WORD_RTF, "a.txt").text.startswith("{\\rtf1\\adeflang1025")
+        assert read(word("Really Word"), "a.rtf").text == "Really Word" and "A page" in read(pdf("A page"), "a.rtf").text
+        assert read(WORD_RTF, "a.doc").text == read(WORD_RTF, "a.rtf").text
+
+
 # --- What it corrects for SAM.gov: Excel -------------------------------------------
 
 

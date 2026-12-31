@@ -894,3 +894,53 @@ def _pdfs_read_before(sync, monkeypatch, tmp_path: Path, files: dict[str, tuple[
         sync.queue_rebundle(conn, _sha(data))
     conn.commit()
     return conn, store, sam
+
+
+RTF_FILE = (rb"{\rtf1\ansi\ansicpg1252{\fonttbl{\f0 Arial;}}{\stylesheet{\s1 heading one;}{\s2 heading two;}}\pard Is this requirem}{\rtlch\fcs1 "
+            rb"ent current?\par}").replace(b"requirem}", b"{requirem}")
+
+
+def test_rtf_stored_as_its_codes_is_read_from_them(sync, monkeypatch) -> None:
+    codes = RTF_FILE.decode()
+    cut = _file("Cut.rtf", RTF_FILE + b" ", codes, version=None)  # its text is not the whole file
+    sam, store, conn = _stored(sync, monkeypatch, {A: (30, [_file("Q and A.rtf", RTF_FILE, codes, version=None)]), B: (40, [cut])})
+    sam.answers = {_rid(1): 404, _rid(2): 404}
+    monkeypatch.setattr(sync, "QUEUE_BUDGET_SECONDS", 0)  # the queue does not come to them
+    _runs(sync, conn)
+    assert _texts(store, A) == ["Is this requirement current?"] and _texts(store, B) == [codes]
+    assert not [url for url in sam.requests if _rid(1) in url or _rid(2) in url]
+    entry = _bundle(store, A)["files"][0]
+    assert entry["extractor_version"] == 3 and entry["status"] == "ok" and "reread_tried" not in entry
+    assert _saved_texts(conn) == [codes]  # for going back
+    _runs(sync, conn, 2)
+    assert _saved_texts(conn) == [codes]
+    monkeypatch.setattr(sync, "REREAD_MODE", "undo")
+    monkeypatch.setattr(sync, "READERS", {})
+    _runs(sync, conn, 2)
+    assert _texts(store, A) == [codes]
+
+
+def test_rtf_codes_are_read_from_also_when_an_earlier_run_kept_them(sync, monkeypatch) -> None:
+    codes = RTF_FILE.decode()
+    _sam, store, conn = _stored(sync, monkeypatch, {A: (30, [_file("Q and A.rtf", RTF_FILE, codes, version=None)])})
+    conn.execute("UPDATE blobs SET tried=3, reread='kept_old', checked=3")
+    _runs(sync, conn)
+    assert _texts(store, A) == ["Is this requirement current?"]
+
+
+def test_rtf_codes_that_read_as_nothing_stay_and_are_tried_once(sync, monkeypatch) -> None:
+    empty = rb"{\rtf1\ansi{\info{\title No wording}}}"
+    _sam, store, conn = _stored(sync, monkeypatch, {A: (30, [_file("Empty.rtf", empty, empty.decode(), version=None)])})
+    _runs(sync, conn)
+    assert _texts(store, A) == [empty.decode()] and _bundle(store, A)["files"][0]["reread_tried"] == 3
+    monkeypatch.setattr(sync, "read_file", lambda *_a, **_k: pytest.fail("read again"))
+    _runs(sync, conn)
+
+
+def test_a_downloaded_rtf_file_replaces_its_codes(sync, monkeypatch) -> None:
+    codes = RTF_FILE.decode()
+    monkeypatch.setattr(sync, "reread_rtf_codes", lambda *_a: None)
+    _sam, store, conn = _stored(sync, monkeypatch, {A: (30, [_file("Q and A.rtf", RTF_FILE, codes, version=None)])})
+    _runs(sync, conn, 2)
+    assert _texts(store, A) == ["Is this requirement current?"]
+    assert sync.why_older_stays(codes, "", "no_text_extracted", RTF_FILE, "a.rtf") == "no_text_extracted"
