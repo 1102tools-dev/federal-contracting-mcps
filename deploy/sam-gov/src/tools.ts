@@ -5,8 +5,10 @@ import {assumedDeadlineOffset, dataFreshness, easternDate, easternTimestamp, eas
 import {ENTITY_TOOL, searchEntities} from "./entity-tools.ts";
 import {EXCLUSION_TOOL, searchExclusions, getPublicDataStatus} from "./exclusion-tools.ts";
 import {lookupNaics} from "./naics-labels.ts";
+import {ATTACHMENT_SEARCH_UNAVAILABLE, attachmentIndexCoverage, attachmentTerms, insideNotice, MAX_INSIDE_WORDS} from "./attachment-search.ts";
 import {
   attachmentCoverage,
+  attachmentPassageContext,
   buildAttachmentManifest,
   DEFAULT_MCP_ATTACHMENT_MAX_CHARS,
   extractAttachmentFileSlice,
@@ -109,7 +111,7 @@ const MAX_OFFSET = 25_000, MAX_ARCHIVED_FETCH_WINDOW = 5_000;
 const codeList = (description: string) => ({type: "array", items: {type: "string"}, maxItems: MAX_CODES, description});
 
 const FILTERS = {
-  keywords: {type: "string", maxLength: 300, description: "Words that must all appear in the title or full description. Put exact phrases in double quotes, e.g. zero trust \"cloud migration\". Word endings are matched loosely (bridge matches bridges)."},
+  keywords: {type: "string", maxLength: 300, description: "Words that must all appear in the title or full description. Put exact phrases in double quotes, e.g. zero trust \"cloud migration\". Word endings are matched loosely (bridge matches bridges). Put a minus or NOT before a word or quoted phrase to leave it out, e.g. cybersecurity -hardware."},
   notice_types: {type: "array", items: {type: "string", enum: NOTICE_TYPES}, description: "Current notice types to include. Omit for all types."},
   naics_codes: codeList("NAICS codes or prefixes (2 to 6 digits); a prefix such as 5415 matches every code under it."),
   psc_codes: codeList("Product and service codes or prefixes, e.g. D3 or R425."),
@@ -122,15 +124,18 @@ const FILTERS = {
   posted_to: dateField("Latest posted date, YYYY-MM-DD."),
   deadline_from: dateField("Earliest response deadline date, YYYY-MM-DD, in the deadline's own time zone."),
   deadline_to: dateField("Latest response deadline date, YYYY-MM-DD."),
-  include_past_deadlines: {type: "boolean", default: false, description: "Include notices whose response deadline has already passed and undated active notices posted over a year ago. SAM.gov keeps some notices active indefinitely after closing or without an archive date; by default they are left out. Award notices and justifications are always included, even when they list a past deadline, and so are undated notices posted within the past year."},
+  include_past_deadlines: {type: "boolean", default: false, description: "Include notices whose response deadline has already passed and undated active notices posted over a year ago. SAM.gov keeps some notices active indefinitely after closing or without an archive date; by default they are left out. Award notices and justifications are included until their archive date, even when they list a past deadline, and so are undated notices posted within the past year."},
   include_earlier_versions: {type: "boolean", default: false, description: "Include earlier versions of amended notices. SAM.gov's file lists every version of a notice as its own row; by default only the latest version of each is included."},
   include_archived: {type: "boolean", default: false, description: "Include archived notices from the rolling 6-year history window in addition to active notices. Setting include_archived to true also includes past-deadline notices unless deadline_from is set."},
 };
 
+/** Passages shown of each attachment, and the fewest there is room for from all of them: three attachments' worth, if more are asked for of each. */
+const DEFAULT_PASSAGES = 20, PASSAGES_SHOWN = 60;
+
 export const TOOLS = [
   {
     name: "search_opportunities",
-    description: "Search SAM.gov contract opportunity notices: solicitations, combined synopses, presolicitations, sources sought, special notices, award notices, and justifications.\n\nAll filters combine. Keyword search covers titles and full descriptions. By default, searches active notices only, shows only the latest version of each amended notice, and leaves out notices whose response deadline has passed as well as undated notices posted over a year ago (award notices and justifications are always kept). Set include_past_deadlines to true to include other active past-deadline or older undated notices, or set include_archived to true to search across both active notices and archived notices from the rolling 6-year history window (useful for prior solicitations, past sole-source J&As, award notices, and market research). Results are sorted by soonest deadline, newest posted date, or keyword relevance, up to 100 notices per call with the total match count; use offset to page. Use get_opportunity for a notice's full description, contacts, related notices, change history, and extracted attachment text.\n\nData comes from SAM.gov's public daily and archived files, not live SAM.gov. Keyword search covers notice titles and descriptions; use get_opportunity to read extracted text from active SAM.gov attachments in a rolling 90-day window.",
+    description: "Search SAM.gov contract opportunity notices: solicitations, combined synopses, presolicitations, sources sought, special notices, award notices, and justifications.\n\nAll filters combine. Keyword search covers titles and full descriptions. By default, searches active notices only, shows only the latest version of each amended notice, and leaves out notices whose response deadline has passed as well as undated notices posted over a year ago (award notices and justifications are kept until their archive date). Set include_past_deadlines to true to include other active past-deadline or older undated notices, or set include_archived to true to search across both active notices and archived notices from the rolling 6-year history window (useful for prior solicitations, past sole-source J&As, award notices, and market research). Results are sorted by soonest deadline, newest posted date, or keyword relevance, up to 100 notices per call with the total match count; use offset to page. Use get_opportunity for a notice's full description, contacts, related notices, change history, and extracted attachment text.\n\nData comes from SAM.gov's public daily and archived files, not live SAM.gov. Keyword search covers notice titles and descriptions; use get_opportunity to read extracted text from active SAM.gov attachments in a rolling 90-day window.",
     inputSchema: {
       type: "object",
       properties: {
@@ -163,6 +168,22 @@ export const TOOLS = [
     annotations: {title: "Get Opportunity", ...READ_ONLY},
   },
   {
+    name: "search_attachments",
+    description: "Search the text of the files attached to one SAM.gov notice: solicitations, statements of work, instructions, forms and other documents. Use it for details that titles and descriptions leave out, e.g. site visits, period of performance, liquidated damages or insurance requirements.\n\nTo check a notice's attachments for several words at once, pass its notice_id or solicitation_number: the answer gives the passages in each attachment that have any of them, with the page or sheet where the file has them, and says which words were not found. To read on, call get_opportunity with the notice_id, the attachment's attachment_index, and attachment_offset set to the passage's match_offset.\n\nOnly attachment text is searched, and many notices have none; use search_opportunities for titles and descriptions. Attachments are read for active notices in a rolling 90-day window.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        keywords: {type: "string", maxLength: 300, description: "Words to look for; each word or phrase is looked for separately. Put phrases in double quotes, e.g. \"period of performance\". A word also finds its plural or singular but no other endings; for all of them end it with *, e.g. subcontract*. Put a minus or NOT before a word or quoted phrase to leave out passages that have it, e.g. travel -lodging."},
+        notice_id: {type: "string", pattern: "^[0-9a-fA-F]{32}$", description: "Search this notice's attachments: its 32-character SAM.gov notice ID, from search_opportunities or an earlier answer."},
+        solicitation_number: {type: "string", maxLength: 100, description: "Search this notice's attachments: its solicitation number, matched with or without its dashes. Used when notice_id is not given."},
+        max_passages: {type: "integer", minimum: 1, maximum: 100, default: DEFAULT_PASSAGES, description: `Most passages to return from each attachment. Default ${DEFAULT_PASSAGES}.`},
+      },
+      required: ["keywords"],
+      additionalProperties: false,
+    },
+    annotations: {title: "Search Notice Attachments", ...READ_ONLY},
+  },
+  {
     name: "summarize_opportunities",
     description: "Count SAM.gov notices grouped by agency, sub-tier, office, NAICS, PSC, set-aside, notice type, place-of-performance state, contracting office state, or posted month. Accepts the same filters as search_opportunities, e.g. counts of open solicitations under one NAICS by set-aside, or set include_archived to true to count across both active notices and the rolling 6-year archive (e.g. which agencies posted the most sources sought notices or sole-source justifications over the past year or the rolling 6-year window, which starts 6 years before today, so the oldest fiscal year in it is only partly covered).",
     inputSchema: {
@@ -186,6 +207,8 @@ export const TOOLS = [
   ENTITY_TOOL,
   EXCLUSION_TOOL,
 ];
+const argsOf = (name: string) => Object.keys(TOOLS.find(tool => tool.name === name)!.inputSchema.properties);
+const SEARCH_ARGS = argsOf("search_opportunities"), SUMMARY_ARGS = argsOf("summarize_opportunities");
 
 // ---------- argument helpers ----------
 
@@ -1652,7 +1675,7 @@ function relevanceScoreSql(ftsTable: string, archivedShard: boolean): string {
 // ---------- tools ----------
 
 async function searchOpportunitiesOnce(db: Database, args: Args, now = new Date(), historyDb?: Database, historyDbOlder?: Database) {
-  unknownKeys(args, Object.keys(TOOLS[0].inputSchema.properties));
+  unknownKeys(args, SEARCH_ARGS);
   const includeArchived = bool(args, "include_archived");
   const includePastDeadlines = bool(args, "include_past_deadlines");
   const limit = int(args, "limit", 25, 1, 100);
@@ -3098,8 +3121,126 @@ export async function getOpportunity(
   };
 }
 
+// ---------- search_attachments ----------
+
+/** Words that are in every text and say little by themselves; in quotes they are looked for. */
+const SAYS_LITTLE = /^(?:an?|the|of|for|to|in|on|at|by|with|from|and|or|as|is|are|be|this|that|what|when|where|how|does|do)$/i;
+const TEXT_ONLY = "Only the text of attachments is searched here, and many notices have none. For titles and descriptions, use search_opportunities.";
+/** Statuses of files some of whose pages gave no text. */
+const PARTLY_READ = new Set([PARTLY_UNREADABLE_STATUS, "ok_ocr_partial", "parse_timeout_partial"]);
+const quotedList = (words: string[], by = ", ") => words.map(word => JSON.stringify(word)).join(by);
+/** "a", "a and b", "a, b and c". */
+const inWords = (items: string[]): string => [...(items.length > 2 ? [items.slice(0, -2).join(", ")] : []), items.slice(-2).join(" and ")].join(", ");
+const someOf = (items: string[], most = 10): string => (items.length > most ? `${items.slice(0, most).join(", ")} and ${items.length - most} more` : inWords(items));
+
+/** The notice get_opportunity would open. The archive is asked only when the active notices do not settle it. */
+async function noticeFor(db: Database, args: Args, now: Date, historyDb?: Database, historyDbOlder?: Database): Promise<Row> {
+  const which = args.notice_id ? {notice_id: args.notice_id} : {solicitation_number: args.solicitation_number};
+  const active: Row = await getOpportunity(db, which, now);
+  const typed = str(args, "solicitation_number", 100)?.toUpperCase();
+  if (!historyDb || (active.found && (args.notice_id || active.solicitation_number?.toUpperCase() === typed))) return active;
+  return await getOpportunity(db, which, now, historyDb, historyDbOlder) as Row;
+}
+
+/** search_attachments: every passage of one notice's attachments that has any of the words, by word, and which words are nowhere in it. */
+export async function searchAttachments(db: Database, args: Args, now = new Date(), historyDb?: Database, historyDbOlder?: Database, attachmentsR2?: AttachmentsBucket, indexDb?: Database): Promise<Row> {
+  unknownKeys(args, ["keywords", "notice_id", "solicitation_number", "max_passages"]);
+  const keywords = str(args, "keywords", 300);
+  if (keywords === undefined) throw new ToolError("keywords is required.");
+  const most = int(args, "max_passages", DEFAULT_PASSAGES, 1, 100);
+  const terms = attachmentTerms(keywords, {plurals: true});
+  const keywordNotes = [
+    ...[...keywords.matchAll(/(?<!\S)([-\u2212\u2013\u2014]+(\p{N}[^\s"]*))/gu)].map(([, typed, word]) => `${JSON.stringify(typed)} was read as ${JSON.stringify(word)}, a number to look for; write NOT ${word} to leave it out.`),
+    ...[...keywords.matchAll(/(?<![\p{L}\p{N}\p{M}])([\p{L}\p{N}\p{M}]{1,2})\*/gu)].map(([, word]) => `* was ignored after ${JSON.stringify(word)}: it needs at least three letters or digits before it.`),
+  ];
+  const small = terms.words.filter(({word, quoted}) => !quoted && SAYS_LITTLE.test(word));
+  if (small.length && small.length < terms.words.length) {
+    terms.words = terms.words.filter(term => !small.includes(term));
+    keywordNotes.push(`Not required in keywords: ${quotedList([...new Set(small.map(({word}) => word.toLowerCase()))])}. Such words say little about what a notice is for; put a word in double quotes to require it.`);
+  }
+  if (terms.words.length > MAX_INSIDE_WORDS) throw new ToolError(`keywords has ${terms.words.length} words and phrases. For one notice, use at most ${MAX_INSIDE_WORDS} in a call.`);
+
+  const notice = await noticeFor(db, args, now, historyDb, historyDbOlder);
+  if (!notice.found) {
+    const asked = args.notice_id ? `ID ${String(args.notice_id).trim().toLowerCase()}` : `solicitation number ${JSON.stringify(str(args, "solicitation_number", 100))}`;
+    throw new ToolError(`No notice with ${asked} is in SAM.gov's public daily file${notice.data_as_of ? ` of ${notice.data_as_of}` : ""}${historyDb ? " or the 6-year archive" : ""}. Check it against search_opportunities results.`);
+  }
+  const link = publicLink(notice.notice_id);
+  const {notes: freshnessNotes, ...freshness} = opportunityFreshness(notice.data_as_of, now);
+  const answer = (results: Row[], notes: string[], updated: string | null) => ({
+    total_matches: results.length, returned: results.length, offset: 0, next_offset: null, attachments_updated_at: updated, data_as_of: notice.data_as_of, ...freshness,
+    results, notes: [...freshnessNotes, ...notes, TEXT_ONLY], source: notice.archived ? ARCHIVED_SOURCE : SOURCE,
+  });
+  // No count: one of 0 would read as a search that found nothing. `incomplete` keeps the answer out of the answer cache.
+  const notSearched = (why: string) => ({...answer([], [], null), total_matches: null, searched: false, incomplete: true, notes: [...freshnessNotes, why], notice_id: notice.notice_id, link});
+
+  const [found, bundle] = await Promise.all([
+    insideNotice(indexDb, {noticeId: notice.notice_id, terms, perFile: most, most: Math.max(PASSAGES_SHOWN, 3 * most)}),
+    fetchAttachmentBundle(attachmentsR2, notice.notice_id, {throwOnError: true}).catch(() => undefined),
+  ]);
+  if (found.state !== "ok" || bundle === undefined) {
+    // A category only, never request text.
+    console.log(JSON.stringify({event: "attachment_search_unavailable", service: "sam-gov", error: found.state === "ok" ? "attachment_bundle" : found.reason}));
+    return notSearched(ATTACHMENT_SEARCH_UNAVAILABLE);
+  }
+  if (!found.indexed) {
+    if (bundle?.files?.length) return notSearched(`This notice's attachments are being updated, so they cannot be searched for the moment. Try again later, or read them with get_opportunity.`);
+    const posted = typeof notice.posted_at === "string" ? notice.posted_at.slice(0, 10) : null;
+    if (notice.archived || (posted && !isWithin90Days(notice.posted_at, now))) {
+      throw new ToolError(`The text of attachments covers active notices in a rolling 90-day window, and this one ${notice.archived ? "is archived" : `was posted on ${posted}`}. Open its attachments on its SAM.gov page: ${link}`);
+    }
+  }
+
+  const manifest = bundle ? buildAttachmentManifest(bundle, notice.notice_id) : null;
+  // The index can be a little behind the files it was made from.
+  const listed = (index: number, filename: string) => (manifest?.files[index]?.filename === filename ? manifest.files[index] : undefined);
+  const skipped = (manifest?.skipped ?? []).filter((file): file is Row => Boolean(file) && typeof file === "object");
+  const later = skipped.reduce((sum, {status, remaining_links}) => sum + (status === "notice_time_capped" ? Number(remaining_links) || 0 : 0), 0);
+  const unread = skipped.filter(({status}) => status !== "notice_time_capped")
+    .map(({filename, url_idx, status}) => ({filename: typeof filename === "string" && filename ? filename : typeof url_idx === "number" ? `attachment link ${url_idx + 1}` : "unnamed file", status: status ?? null}));
+  const withoutText = found.without_text.map(file => ({...file, status: listed(file.attachment_index, file.filename)?.status ?? file.status}));
+  const partly = (manifest?.files ?? []).filter(({status, chars}) => chars > 0 && PARTLY_READ.has(status));
+  const total = (manifest?.files.length ?? found.files_searched + withoutText.length) + unread.length + later;
+  const missing = withoutText.length + unread.length + later;
+
+  const words = terms.words.map(({word}) => word);
+  const hidden = words.filter(word => !found.words_not_found.includes(word) && !found.files.some(({passages}) => passages.some(passage => passage.words.includes(word))) && !found.files.some(({passages, passages_found}) => passages.length < passages_found));
+  const matched = found.passages_total + found.passages_left_out;
+  const files = found.files.map(({attachment_index, filename, status, chars, passages_left_out, passages, ...file}) => {
+    const now = listed(attachment_index, filename);
+    const context = now && bundle ? attachmentPassageContext(bundle, attachment_index, passages.map(({found_at}) => found_at)) : null;
+    return {
+      attachment_index, filename, status: now?.status ?? status, chars, ...(context?.notes.length ? {notes: context.notes} : {}),
+      ...file, ...(passages_left_out ? {passages_left_out} : {}),
+      passages: passages.map(({page, found_at: _, ...passage}, i) => ({...(page === null ? {} : {page}), ...context?.places[i], ...passage})),
+    };
+  });
+  const [is, it] = missing === 1 ? ["has", "it was"] : ["have", "they were"];
+  const names = [...withoutText.map(({filename}) => filename), ...unread.map(({filename}) => filename), ...(later ? [`${later} not read yet`] : [])];
+  return answer(files.length ? [{
+    notice_id: notice.notice_id, title: notice.title, solicitation_number: notice.solicitation_number, notice_type: notice.notice_type,
+    department: notice.agency.department, sub_tier: notice.agency.sub_tier, office: notice.agency.office,
+    posted_date: notice.posted_at?.slice(0, 10) ?? null, response_deadline: notice.response_deadline, response_deadline_assumed_zone: notice.response_deadline_assumed_zone,
+    ...(notice.archived ? {archived: true, archived_on: notice.archived_on} : {}), superseded_by_newer_version: notice.latest_version ? undefined : true, link,
+    matching_attachments: files.length, words_not_found: found.words_not_found, attachments_searched: found.files_searched,
+    attachments_without_text: [...withoutText, ...unread], attachments: files,
+  }] : [], [
+    ...(found.passages_shown < found.passages_total ? [`Showing ${found.passages_shown} of ${found.passages_total} passages. Raise max_passages, or search for fewer words or a longer phrase, to see the rest.`] : []),
+    ...(found.words_not_found.length && found.files_searched ? [`Not found in any of this notice's attachments that have text: ${quotedList(found.words_not_found)}.`] : []),
+    ...(hidden.length ? [`Found only in passages that were left out: ${quotedList(hidden)}.`] : []),
+    ...(!total ? [`No attachments were found for this notice. It may have none, be newly posted, or have them on another site or behind a sign-in: see its SAM.gov page: ${link}`]
+      : missing ? [`${missing} of this notice's ${total} attachment${total === 1 ? "" : "s"} ${is} no text here, so ${it} not searched: ${someOf(names)}. Open ${missing === 1 ? "it" : "them"} on its SAM.gov page: ${link}`] : []),
+    ...(partly.length ? [`Some pages of ${partly.length} of this notice's ${total} attachment${total === 1 ? "" : "s"} have no text here, so they were not searched: ${someOf(partly.map(({filename}) => filename))}. Open ${partly.length === 1 ? "it" : "them"} on its SAM.gov page: ${link}`] : []),
+    ...keywordNotes,
+    ...(terms.without && matched ? [found.passages_left_out
+      ? `Passages that mention ${quotedList(terms.without.words, " or ")} were left out: ${found.passages_left_out} of the ${matched} found. With one notice, a minus leaves out passages, not whole attachments, and matches_by_word still counts the words in them.`
+      : `No passage found mentions ${quotedList(terms.without.words, " or ")}, so none was left out. With one notice, a minus leaves out passages, not whole attachments.`] : []),
+    ...(notice.latest_version ? [] : [`A newer version of this notice exists; in get_opportunity's answer for this one, related_notices entries with latest_version true are current.`]),
+  ], found.index_updated_at);
+}
+
 async function summarizeOpportunitiesOnce(db: Database, args: Args, now = new Date(), historyDb?: Database, historyDbOlder?: Database) {
-  unknownKeys(args, Object.keys(TOOLS[2].inputSchema.properties));
+  unknownKeys(args, SUMMARY_ARGS);
   const includeArchived = bool(args, "include_archived");
   const groupBy = str(args, "group_by", 40);
   if (!groupBy || !Object.hasOwn(GROUPS, groupBy)) throw new ToolError(`group_by must be one of: ${Object.keys(GROUPS).join(", ")}.`);
@@ -3566,13 +3707,27 @@ export async function getPartialDataStatus(db: Database, args: Args, now = new D
   };
 }
 
-export const HANDLERS: Record<string, (db: Database, args: Args, entityDb?: Database, nameIndexDb?: Database, historyDb?: Database, historyDbOlder?: Database, attachmentsR2?: AttachmentsBucket, exclusionDb?: Database) => Promise<unknown>> = {
+/** How long get_data_status waits to hear what attachment search covers. */
+const SEARCH_COVERAGE_MS = 2_000;
+/** The attachments part of get_data_status, with what search_attachments can look in. */
+async function attachmentCoverageWithSearch(bucket: AttachmentsBucket, indexDb: Database | undefined): Promise<Row> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const [coverage, held] = await Promise.all([attachmentCoverage(bucket), Promise.race([
+    attachmentIndexCoverage(indexDb), new Promise<null>(resolve => {timer = setTimeout(() => resolve(null), SEARCH_COVERAGE_MS);}),
+  ]).finally(() => clearTimeout(timer))]);
+  if (held?.state !== "ok") return {...coverage, search: {available: false, note: ATTACHMENT_SEARCH_UNAVAILABLE}};
+  const {state: _, ...counts} = held;
+  return {...coverage, search: {available: true, ...counts, note: "search_opportunities and summarize_opportunities do not match keywords against attachments; search_attachments does, for one notice."}};
+}
+
+export const HANDLERS: Record<string, (db: Database, args: Args, entityDb?: Database, nameIndexDb?: Database, historyDb?: Database, historyDbOlder?: Database, attachmentsR2?: AttachmentsBucket, exclusionDb?: Database, attachmentIndex?: Database) => Promise<unknown>> = {
   search_opportunities: (db, args, _entityDb, _nameIndexDb, historyDb, historyDbOlder) => searchOpportunities(db, args, new Date(), historyDb, historyDbOlder),
   get_opportunity: (db, args, _entityDb, _nameIndexDb, historyDb, historyDbOlder, attachmentsR2) => getOpportunities(db, args, new Date(), historyDb, historyDbOlder, attachmentsR2),
+  search_attachments: (db, args, _entityDb, _nameIndexDb, historyDb, historyDbOlder, attachmentsR2, _exclusionDb, attachmentIndex) => searchAttachments(db, args, new Date(), historyDb, historyDbOlder, attachmentsR2, attachmentIndex),
   summarize_opportunities: (db, args, _entityDb, _nameIndexDb, historyDb, historyDbOlder) => summarizeOpportunities(db, args, new Date(), historyDb, historyDbOlder),
-  get_data_status: async (db, args, entityDb, _nameIndexDb, historyDb, historyDbOlder, attachmentsR2, exclusionDb) => {
+  get_data_status: async (db, args, entityDb, _nameIndexDb, historyDb, historyDbOlder, attachmentsR2, exclusionDb, attachmentIndex) => {
     const [opportunities, publicFiles, attachments] = await Promise.all([getDataStatus(db, args, new Date(), historyDb, historyDbOlder), getPublicDataStatus(entityDb!, new Date(), exclusionDb),
-      attachmentsR2 ? attachmentCoverage(attachmentsR2) : Promise.resolve(undefined)]);
+      attachmentsR2 ? attachmentCoverageWithSearch(attachmentsR2, attachmentIndex) : Promise.resolve(undefined)]);
     const staleFiles = [publicFiles.entities, publicFiles.exclusions].filter(file => file.stale);
     const stale = opportunities.stale || staleFiles.length > 0;
     // Attachment freshness and coverage; a stale or unhealthy extraction adds its notes but does not mark the

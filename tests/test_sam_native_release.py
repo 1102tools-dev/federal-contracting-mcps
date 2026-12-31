@@ -36,7 +36,7 @@ def status():
     return {kind: {"available": True, "file_name": f"{kind}.ZIP", "file_date": "2026-10-11", "row_count": count} for kind, count in (("entities", 100000), ("exclusions", 10000))}
 
 
-def test_contract_rejects_metadata_drift_even_with_six_tools():
+def test_contract_rejects_metadata_drift_even_with_seven_tools():
     expected = tools()
     gate.verify_contract(expected, expected)
     actual = copy.deepcopy(expected)
@@ -65,7 +65,7 @@ def test_release_requires_matching_real_lookup_and_provenance(monkeypatch, exclu
     entity = {"entityRegistration": {"ueiSAM": "ABCDEFGHIJKL"}}
     exclusion = {"exclusionIdentification": exclusion_identification}
     calls = []
-    monkeypatch.setattr(gate, "request", lambda url: {"status": "ok", "release_sha": "abc", "tools": 6})
+    monkeypatch.setattr(gate, "request", lambda url: {"status": "ok", "release_sha": "abc", "tools": 7})
     monkeypatch.setattr(gate, "rpc", lambda base, method, params: {"serverInfo": {"version": "1.1.0"}} if method == "initialize" else {"tools": contract})
 
     def call(base, name, arguments):
@@ -119,7 +119,7 @@ def test_native_workflow_is_tag_guarded_and_verifies_before_release():
     assert release["environment"] == "cloudflare-production"
     steps = release["steps"]
     names = [step.get("name", "") for step in steps]
-    assert names.index("Deploy SAM native Worker") < names.index("Verify deployed SHA, six tools, and public extracts") < names.index("Publish verified native release")
+    assert names.index("Deploy SAM native Worker") < names.index("Verify deployed SHA, seven tools, and public extracts") < names.index("Publish verified native release")
     assert "tags: ['sam-gov-hosted/v*']" in source
     assert "release_version(os.environ['GITHUB_REF'], source)" in source
     assert 'git merge-base --is-ancestor "$GITHUB_SHA" origin/main' in source

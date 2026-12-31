@@ -76,7 +76,7 @@ jobs:
         run: |
           test -n "$CLOUDFLARE_API_TOKEN" || { echo 'Missing Cloudflare deployment credential'; exit 1; }
           npx wrangler deploy --env production --var RELEASE_SHA:$GITHUB_SHA
-      - name: Verify deployed SHA, six tools, and public extracts
+      - name: Verify deployed SHA, seven tools, and public extracts
         if: steps.gate.outputs.deploy == 'true' || steps.gate.outputs.same == 'true'
         env:
           SAM_NATIVE_VERSION: ${{ steps.tag.outputs.version }}

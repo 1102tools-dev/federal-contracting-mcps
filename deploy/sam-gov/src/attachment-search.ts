@@ -1,5 +1,6 @@
-// Searches of attachment text, in the index the origin server keeps (deploy/origin/sam_attachments_index.py). Not used by any
-// tool yet. insideNotice looks in one notice's attachments and acrossNotices in those of every notice that passes the filters.
+// Searches of attachment text, in the index the origin server keeps (deploy/origin/sam_attachments_index.py).
+// insideNotice looks in one notice's attachments (search_attachments in tools.ts) and acrossNotices, not used by any tool yet,
+// in those of every notice that passes the filters.
 // The index has no copy on Cloudflare: while the origin server cannot answer, a search answers {state: "unavailable"}.
 import {boxHealth, noticesOriginEnabled} from "./box-first.ts";
 import {ToolError, type Database} from "./public-types.ts";
@@ -20,9 +21,8 @@ const PER_TEXT_BITS = 16;
 export const MARKS = ["[1102tools:<]", "[1102tools:>]"] as const;
 const [OPEN_MARK, CLOSE_MARK] = MARKS;
 
-/** PLACEHOLDER, for the supervisor to word before a tool shows it: what a tool says when a search is "unavailable".
- * Grants.gov's own is searchFailed in deploy/grants-gov/src/attachments.ts. */
-export const ATTACHMENT_SEARCH_UNAVAILABLE = "[PLACEHOLDER: attachment search unavailable]";
+/** What a tool says when a search is "unavailable", worded as Grants.gov's (searchFailed in deploy/grants-gov/src/attachments.ts). */
+export const ATTACHMENT_SEARCH_UNAVAILABLE = "Attachment search is unavailable right now. Try again shortly. search_opportunities still works, and get_opportunity still opens a notice's attachments.";
 
 /** The index, or undefined when there is none to ask now. */
 export function attachmentIndexDb(env: BoxEnv, headers?: Record<string, string>): Database | undefined {
@@ -38,30 +38,47 @@ export function attachmentIndexDb(env: BoxEnv, headers?: Record<string, string>)
 
 export interface Terms {
   /** Each word or phrase as typed, and its FTS5 query. A caller may widen a query with spellings of its own: '("a" OR "b")'. */
-  words: {word: string; match: string}[];
+  words: {word: string; match: string; quoted: boolean}[];
   /** What to leave out, as typed, and one query for all of it. */
   without: {words: string[]; match: string} | null;
 }
 
+/** A word with its plain plural and singular. A form that is no word finds nothing and does no harm. */
+function endings(word: string): string[] {
+  if (!/^\p{L}{3,}$/u.test(word)) return [word];
+  if (/.{2}ies$/i.test(word)) return [word, `${word.slice(0, -3)}y`, word.slice(0, -1)];
+  if (/.{2}[^sui]s$/i.test(word)) return [word, word.slice(0, -1), ...(/(?:[sxz]|ch|sh)es$/i.test(word) ? [word.slice(0, -2)] : [])];
+  if (/[^aeiou]y$/i.test(word)) return [word, `${word.slice(0, -1)}ies`];
+  return [word, /(?:[sxz]|ch|sh)$/i.test(word) ? `${word}es` : `${word}s`];
+}
+
 /** Words and "exact phrases", with a minus or NOT before one to leave out. The index holds whole words as written, without
- * case or accents, so a word finds only itself. Every term is a quoted string: nothing typed is read as query syntax. */
-export function attachmentTerms(keywords: string): Terms {
-  const words = new Map<string, string>();
+ * case or accents, so a word finds only itself, or with `plurals` its plural and singular too (for a phrase, those of its last
+ * word); one that ends with * finds every word it begins. AND and OR are not looked for. Every term is a quoted string:
+ * nothing typed is read as query syntax. */
+export function attachmentTerms(keywords: string, {plurals = false} = {}): Terms {
+  const words = new Map<string, {match: string; quoted: boolean}>();
   const without = new Map<string, string>();
   let not = false;
   for (const [, dash, phrase, typed] of keywords.matchAll(/(?:(?<!\S)([-\u2212\u2013\u2014]+))?["\u201c\u201d]([^"\u201c\u201d]*)["\u201c\u201d]|([^\s"\u201c\u201d]+)/g)) {
-    if (typed === "NOT" || typed === "AND") {
+    if (typed === "NOT" || typed === "AND" || typed === "OR") {
       not = typed === "NOT";
       continue;
     }
     const minus = phrase === undefined && /^[-\u2212\u2013\u2014]+[\p{L}]/u.test(typed);
     const text = (phrase ?? typed).replace(/[^\p{L}\p{N}\p{M}]+/gu, " ").trim();
     if (!text) continue;
-    (dash || minus || not ? without : words).set(text, `"${text}"`);
+    const star = /[\p{L}\p{N}\p{M}]{3}\*[^\p{L}\p{N}*]*$/u.test(phrase ?? typed);
+    const last = text.match(/\S+$/)![0];
+    const match = star ? `"${text}"*` : anyOf((plurals ? endings(last) : [last]).map(form => `"${text.slice(0, -last.length)}${form}"`));
+    // Shown as typed, without what surrounds it: 52.212-4, not 52 212 4.
+    const word = (phrase ?? typed).replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}\p{M}]+$/gu, "").replace(/\s+/g, " ") + (star ? "*" : "");
+    if (dash || minus || not) without.set(word, match);
+    else words.set(word, {match, quoted: phrase !== undefined});
     not = false;
   }
   if (!words.size) throw new ToolError(without.size ? "keywords only says what to leave out. Add at least one word to look for, e.g. cybersecurity -hardware." : "keywords has no searchable words.");
-  return {words: [...words].map(([word, match]) => ({word, match})), without: without.size ? {words: [...without.keys()], match: anyOf([...without.values()])} : null};
+  return {words: [...words].map(([word, how]) => ({word, ...how})), without: without.size ? {words: [...without.keys()], match: anyOf([...without.values()])} : null};
 }
 
 const anyOf = (matches: string[]): string => (matches.length > 1 ? `(${matches.join(" OR ")})` : matches[0]);
@@ -132,6 +149,8 @@ export interface InsidePassage {
   page: number | null;
   /** Where the snippet starts, as get_opportunity's attachment_offset counts. */
   match_offset: number;
+  /** Where its first match is, counted the same way. */
+  found_at: number;
   words: string[];
   snippet: string;
 }
@@ -174,12 +193,15 @@ interface Passage {
   words: Set<string>;
 }
 
-/** Every passage with any of the words in one notice's attachments. Each word is a search of its own (at most 10 in a call).
+/** Words and phrases looked for in one call inside one notice: each is a search of its own. */
+export const MAX_INSIDE_WORDS = 10;
+
+/** Every passage with any of the words in one notice's attachments. At most MAX_INSIDE_WORDS words.
  * A minus leaves out passages that show the word, not whole files. */
 export async function insideNotice(db: Database | undefined, asked: {noticeId: string; terms: Terms; perFile?: number; most?: number}): Promise<({state: "ok"} & Inside) | Unavailable> {
   const {terms, perFile = 20, most = 60} = asked;
   const notice = asked.noticeId.toLowerCase();
-  if (terms.words.length > 10) throw new RangeError("insideNotice takes at most 10 words");
+  if (terms.words.length > MAX_INSIDE_WORDS) throw new RangeError(`insideNotice takes at most ${MAX_INSIDE_WORDS} words`);
   return attempt(db, async db => {
     const matches = [...terms.words.map(({match}) => match), ...(terms.without ? [terms.without.match] : [])];
     const [meta, known, listed, ...found] = await db.batch!([
@@ -254,7 +276,7 @@ export async function insideNotice(db: Database | undefined, asked: {noticeId: s
         passages: all.filter(passage => chosen.has(passage)).map(({id, page, at, from, to, words: has}) => {
           const whole = texts.get(id)!;
           const [start, end] = around(whole, from, to);
-          return {page, match_offset: at + start, words: words.filter(word => has.has(word)), snippet: `${start ? "..." : ""}${tidy(whole.slice(start, end))}${end < whole.length ? "..." : ""}`};
+          return {page, match_offset: at + start, found_at: at + from, words: words.filter(word => has.has(word)), snippet: `${start ? "..." : ""}${tidy(whole.slice(start, end))}${end < whole.length ? "..." : ""}`};
         }),
       });
     }
@@ -289,6 +311,17 @@ function choose(files: Passage[][], perFile: number, most: number): Set<Passage>
   rest.sort((a, b) => b.passage.words.size - a.passage.words.size || a.place - b.place);
   for (const {file, passage} of rest) take(file, passage);
   return chosen;
+}
+
+// ---------- what the index holds ----------
+
+/** How many notices and files have text to search, and when that last changed. */
+export async function attachmentIndexCoverage(db: Database | undefined): Promise<({state: "ok"; notices_with_text: number; files_with_text: number; index_updated_at: string | null}) | Unavailable> {
+  return attempt(db, async db => {
+    const [meta, {results: [held]}] = await db.batch!([db.prepare(META).bind(),
+      db.prepare("SELECT count(DISTINCT notice_id) AS notices, count(*) AS files FROM notice_files WHERE text_id IS NOT NULL").bind()]);
+    return {notices_with_text: held.notices, files_with_text: held.files, index_updated_at: updatedAt(meta.results)};
+  });
 }
 
 // ---------- across notices ----------
