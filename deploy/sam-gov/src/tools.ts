@@ -3276,7 +3276,8 @@ function lookOf(notice: Row, found: Inside, bundle: RawAttachmentBundle | null):
   };
 }
 
-/** The notes on a search inside one notice, or inside several that share a solicitation number. `newest`: the notice to name when none has attachments. */
+/** The notes on a search inside one notice, or inside several that share a solicitation number. `newest`: the notice to name when none has
+ * attachments; null when that is not to be said. */
 function insideNotes(looks: Look[], terms: Terms, keywordNotes: string[], newest?: string | null): string[] {
   const several = looks.length > 1;
   const sum = (of: (look: Look) => number) => looks.reduce((all, look) => all + of(look), 0);
@@ -3297,7 +3298,7 @@ function insideNotes(looks: Look[], terms: Terms, keywordNotes: string[], newest
     ...(shown < passages ? [`Showing ${shown} of ${passages} passages. Raise max_passages, or search for fewer words or a longer phrase, to see the rest.`] : []),
     ...(nowhere.length && looks.some(({found}) => found.files_searched) ? [`Not found in any of ${their} attachments that have text: ${quotedList(nowhere)}.`] : []),
     ...(hidden.length ? [`Found only in passages that were left out: ${quotedList(hidden)}.`] : []),
-    ...(!total ? [`No attachments were found for this notice. It may have none, be newly posted, or have them on another site or behind a sign-in: see its SAM.gov page: ${newest ? publicLink(newest) : looks[0].link}`]
+    ...(!total ? newest === null ? [] : [`No attachments were found for this notice. It may have none, be newly posted, or have them on another site or behind a sign-in: see its SAM.gov page: ${newest ? publicLink(newest) : looks[0].link}`]
       : missing ? [`${missing} of ${their} ${total} attachment${total === 1 ? "" : "s"} ${is} no text here, so ${it} not searched: ${namesOf(({names}) => names)}. ${open(missing, ({missing}) => missing)}`] : []),
     ...(partly ? [`Some pages of ${partly} of ${their} ${total} attachment${total === 1 ? "" : "s"} have no text here, so they were not searched: ${namesOf(({partly}) => partly)}. ${open(partly, ({partly}) => partly.length)}`] : []),
     ...keywordNotes,
@@ -3380,6 +3381,10 @@ export async function searchAttachments(db: Database, args: Args, now = new Date
       ...insideNotes(looks, terms, keywordNotes),
     ], shared.index_updated_at);
   }
+  // Nothing to search in the current notices is not all there is when an earlier version has text.
+  const earlier = withText.length ? 0 : shared?.earlier_with_text ?? 0;
+  const [theirs, many] = [shared && shared.sharing > 1, earlier > 1];
+  const earlierNote = !earlier ? [] : [`${many ? `Earlier versions of ${theirs ? "these notices" : "this notice"} have` : `An earlier version of ${theirs ? "one of these notices" : "this notice"} has`} attachment text. Set include_earlier_versions to true to search ${many ? "them" : "it"}.`];
   const only = withText[0] ?? shared?.notices.find(({inside}) => inside.without_text.length) ?? shared?.notices[0];
   if (only) notice = noticeOfRow(only.row);
   const [inside, bundle] = await Promise.all([only ? {state: "ok" as const, ...only.inside} : insideNotice(indexDb, {noticeId: notice.notice_id, ...how}), bundleOf(notice.notice_id)]);
@@ -3389,13 +3394,13 @@ export async function searchAttachments(db: Database, args: Args, now = new Date
   if (!found.indexed) {
     if (bundle?.files?.length) return notSearched(`This notice's attachments are being updated, so they cannot be searched for the moment. Try again later, or read them with get_opportunity.`);
     const posted = typeof notice.posted_at === "string" ? notice.posted_at.slice(0, 10) : null;
-    if (notice.archived || (posted && !isWithin90Days(notice.posted_at, now))) {
+    if (!earlier && (notice.archived || (posted && !isWithin90Days(notice.posted_at, now)))) {
       throw new ToolError(`The text of attachments covers active notices in a rolling 90-day window, and this one ${notice.archived ? "is archived" : `was posted on ${posted}`}. Open its attachments on its SAM.gov page: ${publicLink(notice.notice_id)}`);
     }
   }
   const look = lookOf(notice, found, bundle);
   return answer(look.result ? [look.result] : [], [
-    ...shares, ...insideNotes([look], terms, keywordNotes, shared?.newest),
+    ...shares, ...earlierNote, ...insideNotes([look], terms, keywordNotes, earlier ? null : shared?.newest ?? notice.notice_id),
     ...(notice.latest_version ? [] : [`A newer version of this notice exists; in get_opportunity's answer for this one, related_notices entries with latest_version true are current.`]),
   ], found.index_updated_at);
 }

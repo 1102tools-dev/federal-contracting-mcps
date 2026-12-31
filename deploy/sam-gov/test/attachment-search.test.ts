@@ -89,7 +89,7 @@ test("inside notices that share a number: each gets a passage first, and a file 
   const few = await ask({most: 3});
   assert.deepEqual([few.notices.reduce((sum, {inside}) => sum + inside.passages_shown, 0), few.notices.reduce((sum, {inside}) => sum + inside.passages_total, 0)], [3, total]);
   const none = await insideShared(db, {forms: ["S-2"], columns: "o.notice_id, o.posted_at", terms: attachmentTerms("insurance")});
-  assert.deepEqual(none, {state: "ok", index_updated_at: all.index_updated_at, sharing: 0, newest: null, notices: []});
+  assert.deepEqual(none, {state: "ok", index_updated_at: all.index_updated_at, sharing: 0, earlier_with_text: 0, newest: null, notices: []});
 });
 
 test("inside a notice that is not in the index", async () => {

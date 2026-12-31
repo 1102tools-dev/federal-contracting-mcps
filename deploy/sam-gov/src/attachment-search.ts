@@ -217,6 +217,8 @@ export interface InsideShared {
   index_updated_at: string | null;
   /** How many notices have the solicitation number, in the index or not. Earlier versions count only when asked for. */
   sharing: number;
+  /** Earlier versions left out that have text in the index. */
+  earlier_with_text: number;
   /** The newest of them all. */
   newest: string | null;
   /** Those in the index, newest first, or only the newest of all when none is. `row` has the columns asked for, with archived. */
@@ -241,10 +243,13 @@ export async function insideShared(db: Database | undefined, asked: InsideAsked 
   const scope = {sql: lists.map(({from}) => `SELECT o.notice_id FROM ${from}`).join(" UNION ALL "), params: lists.flatMap(({params}) => params)};
   const sharing = [`(SELECT count(*) FROM opportunities o WHERE ${current})`, ...(archivedSince ? [`(SELECT count(*) FROM archived_opportunities o WHERE ${old})`,
     `-(SELECT count(*) FROM opportunities o WHERE ${current} AND EXISTS (SELECT 1 FROM archived_opportunities a WHERE a.notice_id = o.notice_id${earlier ? "" : " AND +a.is_latest = 1"}))`] : [])];
+  const hasText = "EXISTS (SELECT 1 FROM notice_files f WHERE f.notice_id = o.notice_id AND f.text_id IS NOT NULL)";
+  const left = earlier ? [] : [`(SELECT count(*) FROM opportunities o WHERE ${number} AND +o.is_latest = 0 AND ${hasText})`,
+    ...(archivedSince ? [`(SELECT count(*) FROM archived_opportunities o WHERE ${number} AND o.is_latest = 0 AND o.posted_at >= ? AND ${hasText} AND NOT EXISTS (SELECT 1 FROM opportunities a WHERE a.notice_id = o.notice_id))`] : [])];
   return attempt(db, async db => {
-    const about = db.prepare(`SELECT *, ${sharing.join(" + ")} AS sharing FROM (${lists.map(({from, columns}) =>
+    const about = db.prepare(`SELECT *, ${sharing.join(" + ")} AS sharing, ${left.join(" + ") || 0} AS earlier_with_text FROM (${lists.map(({from, columns}) =>
       `SELECT ${columns}, EXISTS (SELECT 1 FROM notices x WHERE x.notice_id = o.notice_id) AS held, row_number() OVER (ORDER BY o.posted_at DESC, o.notice_id) AS place FROM ${from}`).join(" UNION ALL ")}) WHERE held OR place = 1`)
-      .bind(...sharing.flatMap(() => forms), ...scope.params);
+      .bind(...sharing.flatMap(() => forms), ...(earlier ? [] : scope.params), ...scope.params);
     let rows: Row[] = [];
     const looked = await lookInside(db, asked, scope, ([all]) => {
       rows = [...all.results].sort((a, b) => String(b.posted_at ?? "").localeCompare(String(a.posted_at ?? "")) || a.notice_id.localeCompare(b.notice_id));
@@ -252,8 +257,8 @@ export async function insideShared(db: Database | undefined, asked: InsideAsked 
     }, [about]);
     const held = rows.filter(row => row.held);
     return {
-      index_updated_at: looked.updated, sharing: rows[0]?.sharing ?? 0, newest: rows[0]?.notice_id ?? null,
-      notices: (held.length ? held : rows.slice(0, 1)).map(({held: _, place: __, sharing: ___, ...row}) => ({row, inside: looked.of(row.notice_id)})),
+      index_updated_at: looked.updated, sharing: rows[0]?.sharing ?? 0, earlier_with_text: rows[0]?.earlier_with_text ?? 0, newest: rows[0]?.notice_id ?? null,
+      notices: (held.length ? held : rows.slice(0, 1)).map(({held: _, place: __, sharing: ___, earlier_with_text: ____, ...row}) => ({row, inside: looked.of(row.notice_id)})),
     };
   });
 }

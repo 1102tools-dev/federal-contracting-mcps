@@ -160,6 +160,38 @@ test("a shared solicitation number: earlier versions are left out, and not count
   assert.deepEqual((await sharing({[E]: {posted: "2026-12-10", type: "Solicitation", latest: 0}}).ask({keywords: "insurance"})).results.map(({notice_id}: any) => notice_id), [E]);
 });
 
+test("a shared solicitation number: with text only in earlier versions, the answer says so and how to search them", async () => {
+  const none = (found: any) => found.notes.some((note: string) => note.startsWith("No attachments were found"));
+  const current: Shared = {[BARE]: {posted: "2026-12-29", type: "Solicitation"}}, award: Shared = {[OLD]: {posted: "2026-12-28", type: "Award Notice"}};
+  const [first, second]: Shared[] = [{[A]: {posted: "2026-12-20", type: "Solicitation", latest: 0}}, {[E]: {posted: "2026-12-10", type: "Solicitation", latest: 0}}];
+  const cases: [Shared, string][] = [
+    [{...current, ...first}, "An earlier version of this notice has attachment text. Set include_earlier_versions to true to search it."],
+    [{...current, ...first, ...second}, "Earlier versions of this notice have attachment text. Set include_earlier_versions to true to search them."],
+    [{...current, ...award, ...first}, "An earlier version of one of these notices has attachment text. Set include_earlier_versions to true to search it."],
+    [{...current, ...award, ...first, ...second}, "Earlier versions of these notices have attachment text. Set include_earlier_versions to true to search them."],
+  ];
+  for (const [shared, note] of cases) {
+    const {ask, index} = sharing(shared);
+    for (const archived of [false, true]) {
+      index.asked.length = 0;
+      const found = await ask({keywords: "insurance"}, {archived});
+      assert.deepEqual([found.total_matches, found.results, found.notes[0], none(found)], [0, [], note, false]);
+      assert.equal(index.asked.length, 5, "one request: the four of any search, and the notices");
+    }
+    const all = await ask({keywords: "insurance", include_earlier_versions: true});
+    assert.ok(all.total_matches > 0 && !all.notes.some((said: string) => said.includes("include_earlier_versions")));
+  }
+  // An archived earlier version counts, and one without text or beside a current notice that has text is not mentioned.
+  const old = sharing({...current, [D]: {posted: "2026-10-01", type: "Solicitation", latest: 0}});
+  assert.equal((await old.ask({keywords: "quantum"}, {archived: true})).notes[0], cases[0][1]);
+  const bare = await sharing({...current, [OLD]: {posted: "2026-12-01", type: "Solicitation", latest: 0}}).ask({keywords: "insurance"});
+  assert.ok(none(bare) && !bare.notes.some((note: string) => note.includes("include_earlier_versions")));
+  const both = await sharing({[B]: {posted: "2026-12-28", type: "Solicitation"}, ...first}).ask({keywords: "hovercraft"});
+  assert.ok(!both.notes.some((note: string) => note.includes("include_earlier_versions")));
+  // A current notice too old for the index does not turn it into an error.
+  assert.equal((await sharing({[BARE]: {posted: "2026-08-01", type: "Solicitation"}, ...first}).ask({keywords: "insurance"})).notes[0], cases[0][1]);
+});
+
 test("a shared solicitation number: with no attachments under it, the answer names the newest notice", async () => {
   const {ask} = sharing({[OLD]: {posted: "2026-05-01", type: "Solicitation"}, [BARE]: {posted: "2026-12-29", type: "Award Notice"}});
   const found = await ask({keywords: "insurance"});
