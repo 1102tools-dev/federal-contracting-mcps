@@ -3333,7 +3333,8 @@ export async function searchAttachments(db: Database, args: Args, now = new Date
   if (int(args, "offset", 0, 0, MAX_OFFSET) > 0) {
     throw new ToolError(`offset must be 0 with ${one}: ${one === "notice_id" ? "there is only one notice to list" : "its notices are all listed at once"}. For more passages from each attachment, raise max_passages. To read on in one, call get_opportunity with its attachment_index and attachment_offset.`);
   }
-  // The switches are no matter: the notice is found whatever its deadline, version or archive date.
+  // The switches do no harm: a notice is found whatever its deadline or archive date, and include_earlier_versions adds the earlier
+  // versions under a solicitation number.
   const filters = Object.keys(ATTACHMENT_FILTERS).filter(key => !key.startsWith("include_") && ![undefined, null, ""].includes(args[key] as any) && !(Array.isArray(args[key]) && !(args[key] as unknown[]).length));
   if (filters.length) throw new ToolError(`Leave out ${inWords(filters)} with ${one}: only ${one === "notice_id" ? "that notice's attachments" : "the attachments of notices with that number"} are searched.`);
 
@@ -3358,11 +3359,14 @@ export async function searchAttachments(db: Database, args: Args, now = new Date
   const how = {terms, perFile: most, most: Math.max(PASSAGES_SHOWN, 3 * most)};
   const bundleOf = (id: string) => fetchAttachmentBundle(attachmentsR2, id, {throwOnError: true}).catch(() => undefined);
 
-  // Several notices can have the number: a sources sought, its solicitation, each amendment, the award, the justification.
-  const shared = one === "notice_id" ? undefined : await insideShared(indexDb, {forms: solicitationNumberForms(str(args, "solicitation_number", 100)!), columns: SUMMARY_COLUMNS,
+  // Several notices can have the number: a sources sought, its solicitation, the award, the justification. Each amendment is a version
+  // of its notice, left out as across notices.
+  const shared = one === "notice_id" ? undefined : await insideShared(indexDb, {forms: solicitationNumberForms(str(args, "solicitation_number", 100)!), columns: SUMMARY_COLUMNS, earlier: bool(args, "include_earlier_versions"),
     ...(historyDb ? {archivedSince: new Date(now.getTime() - 100 * 86_400_000).toISOString().slice(0, 10)} : {}), ...how});
   if (shared && shared.state !== "ok") return unavailable(shared.reason);
   const withText = shared?.notices.filter(({inside}) => inside.files_searched) ?? [];
+  const shares = shared && shared.sharing > 1 && withText.length
+    ? [`${shared.sharing} notices share this solicitation number; the ${withText.length} with searchable attachment text ${withText.length === 1 ? "was" : "were all"} searched.`] : [];
   if (shared && withText.length > 1) {
     const looks: Look[] = [];
     // One at a time: the files of one notice can be tens of megabytes.
@@ -3372,7 +3376,7 @@ export async function searchAttachments(db: Database, args: Args, now = new Date
       looks.push(lookOf(noticeOfRow(row), inside, files));
     }
     return answer(looks.flatMap(({result}) => result ?? []), [
-      `${shared.sharing} notices share this solicitation number; the ${withText.length} with searchable attachment text were all searched.`,
+      ...shares,
       ...insideNotes(looks, terms, keywordNotes),
     ], shared.index_updated_at);
   }
@@ -3391,7 +3395,7 @@ export async function searchAttachments(db: Database, args: Args, now = new Date
   }
   const look = lookOf(notice, found, bundle);
   return answer(look.result ? [look.result] : [], [
-    ...insideNotes([look], terms, keywordNotes, shared?.newest),
+    ...shares, ...insideNotes([look], terms, keywordNotes, shared?.newest),
     ...(notice.latest_version ? [] : [`A newer version of this notice exists; in get_opportunity's answer for this one, related_notices entries with latest_version true are current.`]),
   ], found.index_updated_at);
 }

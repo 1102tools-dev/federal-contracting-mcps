@@ -106,14 +106,14 @@ test("a shared solicitation number: an old notice without files does not hide a 
   const [notice] = found.results;
   assert.deepEqual([notice.notice_id, notice.notice_type, notice.posted_date, notice.link], [A, "Justification", "2026-12-20", `https://sam.gov/opp/${A}/view`]);
   assert.deepEqual(notice.attachments[0].passages.map(({page}: any) => page), [1, 3]);
-  // One notice was searched, so the answer is that notice's own.
+  // One notice was searched, so the answer is that notice's own, but for the note on the number.
   const alone = await search({keywords: '"zero trust architecture"', notice_id: A});
-  assert.deepEqual(found.notes, alone.notes);
+  assert.deepEqual(found.notes, ["2 notices share this solicitation number; the 1 with searchable attachment text was searched.", ...alone.notes]);
   assert.deepEqual(notice.attachments, alone.results[0].attachments);
   assert.equal(index.asked.filter(sql => sql.includes("match_spans")).length, 1, "the attachments are searched once, not once for each notice");
   const nothing = await ask({keywords: "hovercraft"});
   assert.deepEqual([nothing.total_matches, nothing.results], [0, []]);
-  assert.match(nothing.notes[0], /^Not found in any of this notice's attachments that have text: "hovercraft"\.$/);
+  assert.match(nothing.notes[1], /^Not found in any of this notice's attachments that have text: "hovercraft"\.$/);
 });
 
 test("a shared solicitation number: every notice with text is searched, newest first, and the answer says so", async () => {
@@ -140,9 +140,24 @@ test("a shared solicitation number: every notice with text is searched, newest f
   assert.match(none.notes[0], SHARED_NOTE);
   const minus = await ask({keywords: "insurance -women"});
   assert.ok(minus.notes.some((note: string) => note.includes("With a solicitation number, a minus leaves out passages, not whole attachments")), JSON.stringify(minus.notes));
-  // An earlier version is marked as in any other answer.
+});
+
+test("a shared solicitation number: earlier versions are left out, and not counted, unless asked for", async () => {
   const versions = sharing({[A]: {posted: "2026-12-20", type: "Solicitation"}, [E]: {posted: "2026-12-10", type: "Solicitation", latest: 0}});
-  assert.deepEqual((await versions.ask({keywords: "insurance"})).results.map((row: any) => row.superseded_by_newer_version), [undefined, true]);
+  const latest = await versions.ask({keywords: "insurance"});
+  assert.deepEqual(latest.results.map(({notice_id}: any) => notice_id), [A]);
+  assert.ok(!latest.notes.some((note: string) => SHARED_NOTE.test(note)), "one notice, however many versions");
+  assert.deepEqual(await versions.ask({keywords: "insurance", include_earlier_versions: false}), latest);
+  const all = await versions.ask({keywords: "insurance", include_earlier_versions: true});
+  assert.deepEqual(all.results.map(({notice_id, superseded_by_newer_version}: any) => [notice_id, superseded_by_newer_version]), [[A, undefined], [E, true]]);
+  assert.match(all.notes[0], /^2 notices share this solicitation number; the 2 with /);
+  // Another type of notice under the number is no version of it.
+  const mixed = sharing({[A]: {posted: "2026-12-20", type: "Solicitation"}, [E]: {posted: "2026-12-10", type: "Solicitation", latest: 0}, [B]: {posted: "2026-12-28", type: "Justification"}});
+  const two = await mixed.ask({keywords: "insurance"}, {archived: true});
+  assert.deepEqual(two.results.map(({notice_id}: any) => notice_id), [B, A]);
+  assert.match(two.notes[0], /^2 notices share this solicitation number; the 2 with /);
+  // A number under which every notice listed is an earlier version still opens the one get_opportunity does.
+  assert.deepEqual((await sharing({[E]: {posted: "2026-12-10", type: "Solicitation", latest: 0}}).ask({keywords: "insurance"})).results.map(({notice_id}: any) => notice_id), [E]);
 });
 
 test("a shared solicitation number: with no attachments under it, the answer names the newest notice", async () => {

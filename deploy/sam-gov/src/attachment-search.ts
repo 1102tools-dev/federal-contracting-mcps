@@ -215,7 +215,7 @@ export async function insideNotice(db: Database | undefined, asked: InsideAsked 
 
 export interface InsideShared {
   index_updated_at: string | null;
-  /** How many notices have the solicitation number, in the index or not. */
+  /** How many notices have the solicitation number, in the index or not. Earlier versions count only when asked for. */
   sharing: number;
   /** The newest of them all. */
   newest: string | null;
@@ -225,19 +225,22 @@ export interface InsideShared {
 
 /** The same in the attachments of every notice that has a solicitation number, in one search of the index. `forms`: the
  * number's spellings. `columns` are read from `o`, a notice, posted_at among them. With `archivedSince`, also archived notices
- * posted since then: the index has none from before its window. */
-export async function insideShared(db: Database | undefined, asked: InsideAsked & {forms: string[]; columns: string; archivedSince?: string}): Promise<({state: "ok"} & InsideShared) | Unavailable> {
-  const {forms, columns, archivedSince} = asked;
+ * posted since then: the index has none from before its window. Earlier versions of a notice are left out unless `earlier`. */
+export async function insideShared(db: Database | undefined, asked: InsideAsked & {forms: string[]; columns: string; archivedSince?: string; earlier?: boolean}): Promise<({state: "ok"} & InsideShared) | Unavailable> {
+  const {forms, columns, archivedSince, earlier} = asked;
   const number = `o.solicitation_number COLLATE NOCASE IN (${forms.map(() => "?").join(", ")})`;
+  // The + keeps SQLite to the index on the number. The archive's has is_latest and posted_at too.
+  const current = `${number}${earlier ? "" : " AND +o.is_latest = 1"}`;
+  const old = `${number} AND o.is_latest ${earlier ? "IN (0, 1)" : "= 1"}`;
   const lists = [
-    {from: `opportunities o WHERE ${number}`, params: forms, columns: `${columns}, NULL AS archived_on, 0 AS archived`},
-    // is_latest is there for the index on these three columns. On the day a notice is archived both tables can have it.
-    ...(archivedSince ? [{from: `archived_opportunities o WHERE ${number} AND o.is_latest IN (0, 1) AND o.posted_at >= ? AND NOT EXISTS (SELECT 1 FROM opportunities a WHERE a.notice_id = o.notice_id)`,
+    {from: `opportunities o WHERE ${current}`, params: forms, columns: `${columns}, NULL AS archived_on, 0 AS archived`},
+    // On the day a notice is archived both tables can have it.
+    ...(archivedSince ? [{from: `archived_opportunities o WHERE ${old} AND o.posted_at >= ? AND NOT EXISTS (SELECT 1 FROM opportunities a WHERE a.notice_id = o.notice_id)`,
       params: [...forms, archivedSince], columns: `${columns}, o.archived_on, 1 AS archived`}] : []),
   ];
   const scope = {sql: lists.map(({from}) => `SELECT o.notice_id FROM ${from}`).join(" UNION ALL "), params: lists.flatMap(({params}) => params)};
-  const sharing = [`(SELECT count(*) FROM opportunities o WHERE ${number})`, ...(archivedSince ? [`(SELECT count(*) FROM archived_opportunities o WHERE ${number})`,
-    `-(SELECT count(*) FROM opportunities o WHERE ${number} AND EXISTS (SELECT 1 FROM archived_opportunities a WHERE a.notice_id = o.notice_id))`] : [])];
+  const sharing = [`(SELECT count(*) FROM opportunities o WHERE ${current})`, ...(archivedSince ? [`(SELECT count(*) FROM archived_opportunities o WHERE ${old})`,
+    `-(SELECT count(*) FROM opportunities o WHERE ${current} AND EXISTS (SELECT 1 FROM archived_opportunities a WHERE a.notice_id = o.notice_id${earlier ? "" : " AND +a.is_latest = 1"}))`] : [])];
   return attempt(db, async db => {
     const about = db.prepare(`SELECT *, ${sharing.join(" + ")} AS sharing FROM (${lists.map(({from, columns}) =>
       `SELECT ${columns}, EXISTS (SELECT 1 FROM notices x WHERE x.notice_id = o.notice_id) AS held, row_number() OVER (ORDER BY o.posted_at DESC, o.notice_id) AS place FROM ${from}`).join(" UNION ALL ")}) WHERE held OR place = 1`)

@@ -100,6 +100,6 @@ def test_no_query_of_a_search_by_solicitation_number_is_refused(server, tmp_path
         db.execute("UPDATE opportunities SET solicitation_number = 'W9124M-27-Q-A007' WHERE notice_id IN (?, ?)", (A, B))
     with sqlite3.connect(tmp_path / "history.sqlite") as db:
         db.execute("UPDATE archived_opportunities SET solicitation_number = 'W9124M27QA007' WHERE notice_id = ?", (D,))
-    [found, none] = search(server, [{"keywords": word, "solicitation_number": "W9124M27QA007"} for word in ('"zero trust"', "hovercraft")])
-    assert [found["refused"], found["error"], none["refused"], none["error"]] == [[], None, [], None]
+    [found, none, earlier] = search(server, [{"keywords": word, "solicitation_number": "W9124M27QA007"} for word in ('"zero trust"', "hovercraft")] + [{"keywords": "hovercraft", "solicitation_number": "W9124M27QA007", "include_earlier_versions": True}])
+    assert [(one["refused"], one["error"]) for one in (found, none, earlier)] == [([], None)] * 3
     assert (found["found"], found["total"], none["found"], none["total"]) == ([["a", False], ["d", True]], 2, [], 0)
