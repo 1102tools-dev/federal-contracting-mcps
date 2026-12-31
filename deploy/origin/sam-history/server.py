@@ -589,17 +589,17 @@ def _exact_words(packed: bytes, wanted: str, unwanted: str, seen: _Seen | None =
     return has
 
 
-def _text_has(known: set[tuple[int, int | None, str]], text: int, which: int | None, hows: str, packed: bytes | None) -> int:
-    """Whether a text has a passage with one of some terms, or, without `which`, one with all of them, asked of one passage after another.
+def _text_has(known: set[tuple[int, int, str]], text: int, which: int, hows: str, packed: bytes | None) -> int:
+    """Whether a text has a passage with one of some terms, or, with `which` -1, one with all of them, asked of one passage after another.
     Without `packed`: whether one asked before had it, so that the text's others need not be read. A passage read for one term is
     looked through for the others too."""
     asked = (text, which, hows)
     if packed is None or asked in known:
         return int(asked in known)
     raw, terms = zlib.decompress(packed), _terms(hows)
-    if which is None:
+    if which < 0:
         if all(term.is_in_raw(raw) for term in terms):
-            known.add(asked)
+            known.update((text, place, hows) for place in range(-1, len(terms)))
     else:
         known.update((text, place, hows) for place, term in enumerate(terms) if (text, place, hows) not in known and term.is_in_raw(raw))
     return int(asked in known)

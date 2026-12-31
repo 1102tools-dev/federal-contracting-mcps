@@ -97,7 +97,7 @@ export function origin(titles: Record<string, string> = {}, more: Record<string,
     const asked = `${text} ${which} ${hows}`;
     if (packed !== null) {
       const has = new Set(places(unpacked(packed), hows).map(([, , place]) => place));
-      if (which === null ? has.size === JSON.parse(String(hows)).length : has.has(Number(which))) known.add(asked);
+      if (Number(which) < 0 ? has.size === JSON.parse(String(hows)).length : has.has(Number(which))) known.add(asked);
     }
     return Number(known.has(asked));
   });
