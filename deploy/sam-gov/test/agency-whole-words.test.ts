@@ -1,7 +1,7 @@
 // December 31, 2026: agency text was matched anywhere in a name, so "Labor" returned Air Force Research Laboratory (35
 // notices, 5 of them Labor's) and "State" the UNITED STATES GOVERNMENT PUBLISHING OFFICE. Agency text now matches whole
-// words, and everything a real name or abbreviation matched still does. Also here: deadline_to alone returned
-// notices whose deadline is before their posted date, which deadline_from with deadline_to leaves out.
+// words, and everything a real name or abbreviation matched still does. Also here: a notice whose deadline is before
+// its posted date is left out by default unless the year looks mistyped, and always with deadline_to.
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {DatabaseSync} from "node:sqlite";
@@ -101,20 +101,25 @@ test("the longest list of long names stays within D1's 100 parameters", () => {
   assert.ok(p.params.length <= 100, String(p.params.length));
 });
 
-test("deadline_to leaves out a deadline before the posted date, as deadline_from with it does", async () => {
+test("a deadline before the posted date is left out by default unless the year looks mistyped, and always with deadline_to", async () => {
   const {db, add} = fixture();
-  add(50, NAMES[0], "2026-12-15", "2026-01-12"); // a year off
+  add(50, NAMES[0], "2026-12-15", "2026-12-01"); // posted after closing
   add(51, NAMES[0], "2026-12-15", "2026-12-10", "Award Notice");
   add(52, NAMES[0], "2026-12-15", null);
+  add(53, NAMES[0], "2026-12-15", "2026-01-12"); // the year is one too early
+  add(54, NAMES[0], "2026-12-15", "2025-12-20"); // a year on is past too
   const search = async (args: object): Promise<any> => searchOpportunities(db, {agency: "Labor", limit: 50, ...args}, NOW);
-  // Kept by default, like an undated notice.
+  // The recent undated notice stays, and so does the mistyped year.
   const plain = await search({});
-  assert.deepEqual(found(plain), [0, 50, 51, 52]);
-  assert.ok(plain.notes.some((n: string) => /before its posted date, a SAM.gov data error, is kept/.test(n)));
-  assert.deepEqual(found(await search({deadline_from: "2026-01-01"})), [0, 50, 51]);
+  assert.deepEqual(found(plain), [0, 51, 52, 53]);
+  assert.ok(plain.notes.includes("Notices whose response deadline has passed and undated notices posted over a year ago are excluded (award notices and justifications are kept). A notice posted in the past 60 days whose deadline is before its posted date is kept if that deadline would fall in the next 60 days a year later, since the year is likely mistyped. Set include_past_deadlines to true to include them."));
+  assert.deepEqual(found(await search({deadline_from: "2026-01-01"})), [0, 51, 53]);
+  assert.deepEqual(found(await search({include_past_deadlines: true})), [0, 50, 51, 52, 53, 54]);
+  const counted = async (args: object) => (await summarizeOpportunities(db, {group_by: "notice_type", agency: "Labor", ...args}, NOW) as any).total_matches;
+  assert.deepEqual([await counted({}), await counted({include_past_deadlines: true}), await counted({deadline_to: "2027-01-31"})], [4, 6, 2]);
   const due = await search({deadline_to: "2027-01-31"});
   assert.deepEqual(found(due), [0, 51]); // award notices are kept, as the description says
-  assert.ok(due.notes.some((n: string) => /With deadline_to set, so is a notice whose deadline is before its posted date/.test(n)));
+  assert.ok(due.notes.includes("Notices whose response deadline has passed are excluded (award notices and justifications are kept). Set include_past_deadlines to true to include them."));
   assert.deepEqual(found(await search({deadline_from: "2026-12-31", deadline_to: "2027-01-31"})), [0]);
-  assert.deepEqual(found(await search({deadline_to: "2027-01-31", include_past_deadlines: true})), [0, 50, 51]);
+  assert.deepEqual(found(await search({deadline_to: "2027-01-31", include_past_deadlines: true})), [0, 50, 51, 53, 54]);
 });

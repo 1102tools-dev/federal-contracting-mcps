@@ -1184,6 +1184,20 @@ function sharedNumberNote(asked: NumberAsked | undefined, row: Row, siblings: Ro
     + (others.length === 1 ? `The other is ${named[0]}. Pass its notice_id to open it.` : `The others are ${someOf(named)}. Pass a notice_id to open one.`)];
 }
 
+/** How recent a notice, and how near its deadline a year later, for a deadline before the posted date to be read as a mistyped year. */
+const MISTYPED_YEAR_DAYS = 60;
+
+const utcSeconds = (d: Date) => d.toISOString().slice(0, 19) + "Z";
+
+/** The earliest moment that, with one year added, is not before `now`: the same date and time a year earlier.
+ *  On February 29 that date does not exist, so it is the start of March 1 (February 28 a year on is already past). */
+export function oneYearBefore(now: Date): Date {
+  const d = new Date(now);
+  d.setUTCFullYear(d.getUTCFullYear() - 1);
+  if (d.getUTCDate() !== now.getUTCDate()) d.setUTCHours(0, 0, 0, 0);
+  return d;
+}
+
 export function buildQuery(args: Args, now: Date, opts: QueryOptions = {}): Query {
   const table = opts.archivedTable ? "archived_opportunities" : "opportunities";
   const ftsTable = opts.archivedTable ? "archived_opportunities_fts" : "opportunities_fts";
@@ -1301,18 +1315,22 @@ export function buildQuery(args: Args, now: Date, opts: QueryOptions = {}): Quer
     // Undated non-award notices posted over a year ago are stale SAM.gov
     // records left active without an archive date; treat them as expired.
     const undatedCutoff = new Date(now.getTime() - 365 * 86_400_000).toISOString().slice(0, 10);
-    // A search by latest deadline is for real deadlines: one before the posting date would always pass deadline_to.
-    // Undated notices never do, so the whole exception is left out.
+    // A deadline before the posting date is a past deadline like any other: usually a cancellation or update
+    // posted after closing. But on some open notices the year is typed one too early, so a newly posted one is kept
+    // if its deadline a year later is ahead and near. Ahead alone is not enough: that is true of any notice posted
+    // soon after it closed. The limits are worked out here, so no row needs date math, and written into the
+    // statement, as the sort does with the time now, to leave D1's 100 parameters to the filters.
+    // deadline_to never matches an undated notice and is for real deadlines, so both parts are left out with it.
     const dueBy = date(args, "deadline_to") !== undefined;
+    const yearAgo = oneYearBefore(now), near = MISTYPED_YEAR_DAYS * 86_400_000;
+    const mistypedYear = `(o.response_deadline_utc >= '${utcSeconds(yearAgo)}' AND o.response_deadline_utc <= '${utcSeconds(new Date(yearAgo.getTime() + near))}' AND o.posted_date >= '${new Date(now.getTime() - near).toISOString().slice(0, 10)}' AND substr(o.response_deadline_utc, 1, 10) < o.posted_date)`;
     q.where.push(
-      // A deadline before the posting date is a typo in SAM.gov's data (e.g. a year off); treat it like
-      // an undated notice instead of hiding an open solicitation as expired.
-      `(o.notice_type IN (${NO_RESPONSE_TYPES.map(() => "?").join(", ")}) OR o.response_deadline_utc >= ?${dueBy ? "" : " OR ((o.response_deadline_utc IS NULL OR substr(o.response_deadline_utc, 1, 10) < o.posted_date) AND o.posted_date >= ?)"})`,
+      `(o.notice_type IN (${NO_RESPONSE_TYPES.map(() => "?").join(", ")}) OR o.response_deadline_utc >= ?${dueBy ? "" : ` OR (o.response_deadline_utc IS NULL AND o.posted_date >= ?) OR ${mistypedYear}`})`,
     );
-    q.params.push(...NO_RESPONSE_TYPES, now.toISOString().slice(0, 19) + "Z", ...(dueBy ? [] : [undatedCutoff]));
+    q.params.push(...NO_RESPONSE_TYPES, utcSeconds(now), ...(dueBy ? [] : [undatedCutoff]));
     q.notes.push(dueBy
-      ? "Notices whose response deadline has passed are excluded (award notices and justifications are kept). With deadline_to set, so is a notice whose deadline is before its posted date, a SAM.gov data error. Set include_past_deadlines to true to include them."
-      : "Notices whose response deadline has passed and undated notices posted over a year ago are excluded (award notices and justifications are kept). A notice whose deadline is before its posted date, a SAM.gov data error, is kept like an undated notice if it was posted within the past year. Set include_past_deadlines to true to include them.");
+      ? "Notices whose response deadline has passed are excluded (award notices and justifications are kept). Set include_past_deadlines to true to include them."
+      : `Notices whose response deadline has passed and undated notices posted over a year ago are excluded (award notices and justifications are kept). A notice posted in the past ${MISTYPED_YEAR_DAYS} days whose deadline is before its posted date is kept if that deadline would fall in the next ${MISTYPED_YEAR_DAYS} days a year later, since the year is likely mistyped. Set include_past_deadlines to true to include them.`);
   }
   return q;
 }

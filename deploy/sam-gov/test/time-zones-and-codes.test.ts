@@ -137,10 +137,10 @@ test("entity state_code: made-up codes error, real US codes with no match and fo
   assert.equal((await searchEntities(db as any, {state_code: "ON"})).totalRecords, 1);
 });
 
-test("the past-deadline note says notices with a deadline before their posted date are kept", async () => {
+test("the past-deadline note says what is left out by default", async () => {
   const {act, hist} = fixture();
   const s: any = await searchOpportunities(act, {}, NOW, hist);
-  assert.ok(s.notes.some((n: string) => /deadline is before its posted date, .* is kept/.test(n)), JSON.stringify(s.notes));
+  assert.ok(s.notes.includes("Notices whose response deadline has passed and undated notices posted over a year ago are excluded (award notices and justifications are kept). A notice posted in the past 60 days whose deadline is before its posted date is kept if that deadline would fall in the next 60 days a year later, since the year is likely mistyped. Set include_past_deadlines to true to include them."), JSON.stringify(s.notes));
 });
 
 test("notice_types Justification says the older Justification and Approval (J&A) type is separate", async () => {
