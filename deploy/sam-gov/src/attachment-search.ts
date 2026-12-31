@@ -538,16 +538,17 @@ function wantedSql(terms: Terms, within = ""): {sql: string; params: unknown[]} 
 function symbolSteps(terms: Terms, {within = "", newest, checked = CHECKED}: {within?: string; newest?: {sql: string; params: unknown[]}; checked?: typeof CHECKED} = {}) {
   const bare = wantedSql(terms, within);
   const signed = terms.words.filter(({symbols}) => symbols), out = terms.without?.symbols ?? [];
-  const each = signed.map((_, i) => `t IN (SELECT t FROM looked WHERE has & ${2 << i})`);
+  // Read once for all of them, since each step read is copied (see acrossNotices).
+  const each = [...signed.map((_, i) => `max(has & ${2 << i}) > 0`), ...(out.length ? ["max(has & 1) = 0"] : [])].join(" AND ");
   return {
     sql: `bare(t) AS MATERIALIZED (${bare.sql}),${newest ? newest.sql : ""}
       candidates(id, passes, k, others) AS MATERIALIZED (${newest ? `SELECT f.id, r.t IS NOT NULL, row_number() OVER (ORDER BY r.t IS NULL, r.d DESC, f.id), sum(r.t IS NULL) OVER () FROM` : "SELECT id, 1, 1, 0 FROM"}
         (SELECT rowid AS id FROM passages_fts WHERE passages_fts MATCH ? AND ${text("rowid")} IN (SELECT t FROM bare)) f${newest ? ` LEFT JOIN recent r ON r.t = ${text("f.id")}` : ""}),
       looked(id, t, has) AS MATERIALIZED (SELECT p.id, ${text("p.id")}, exact_words(p.packed, ?, ?) FROM candidates c CROSS JOIN passages p ON p.id = c.id${newest ? " WHERE c.k <= CASE WHEN c.passes THEN ? WHEN c.others <= ? THEN c.k ELSE 0 END" : ""}),
-      wanted(t) AS MATERIALIZED (SELECT t FROM bare WHERE ${[...each, ...(out.length ? ["t NOT IN (SELECT t FROM looked WHERE has & 1)"] : [])].join(" AND ")})`,
+      wanted(t) AS MATERIALIZED (${signed.length ? `SELECT t FROM looked GROUP BY t HAVING ${each}` : "SELECT t FROM bare EXCEPT SELECT t FROM looked WHERE has & 1"})`,
     params: [...bare.params, ...(newest?.params ?? []), anyOf([...signed, ...out].map(({match}) => match)), JSON.stringify(signed.map(({how}) => how)), JSON.stringify(out.map(({how}) => how)),
       ...(newest ? [checked.passing, checked.others] : [])],
-    /** A page that has every one of them. */
+    /** A page that has every one of them, or nothing to add when none has to be there. */
     has: (id: string) => (signed.length ? ` AND ${id} IN (SELECT id FROM looked WHERE has >= ${2 ** (signed.length + 1) - 2})` : ""),
   };
 }
@@ -614,10 +615,11 @@ export async function acrossNotices(db: Database | undefined, asked: {terms: Ter
   const eligible = lists.map(({table, archived, where}) =>
     `SELECT o.notice_id, o.posted_date, ${archived}, o.rowid FROM notices x CROSS JOIN ${table} o ON o.notice_id = x.notice_id${where.length ? ` WHERE ${where.join(" AND ")}` : ""}`);
   // The words in a notice's title, and in its title or description. This index reads word stems: "clean" finds "cleaning".
-  const said = lists.flatMap(({table, archived}) => ["{title} : ", ""].map(columns => signed
-    ? `SELECT f.rowid AS r, ${archived} AS a, ${columns ? 1 : 0} AS title FROM json_each(?) j CROSS JOIN ${table}_fts f CROSS JOIN ${table} o ON o.rowid = f.rowid WHERE ${table}_fts MATCH '${columns}(' || (j.value ->> 0) || ')'
-        AND f.rowid IN (SELECT r FROM matched WHERE a = ${archived}) AND exact_text(${columns ? "o.title" : "o.title || ' ' || coalesce(o.description, '')"}, j.value ->> 1)`
-    : `SELECT f.rowid AS r, ${archived} AS a, ${columns ? 1 : 0} AS title FROM json_each(?) j CROSS JOIN ${table}_fts f WHERE ${table}_fts MATCH '${columns}(' || j.value || ')'`));
+  const said = lists.flatMap(({table, archived}) => ["{title} : ", ""].map(columns =>
+    `SELECT f.rowid AS r, ${archived} AS a, ${columns ? 1 : 0} AS title${signed ? ", j.value ->> 1 AS how" : ""} FROM json_each(?) j CROSS JOIN ${table}_fts f WHERE ${table}_fts MATCH '${columns}(' || ${signed ? "(j.value ->> 0)" : "j.value"} || ')'`));
+  // Nor does it have symbols. Of m, so that only the notices matched are read.
+  const saidExact = signed ? ` AND exact_text(CASE m.a ${lists.map(({table, archived}) =>
+    `WHEN ${archived} THEN (SELECT CASE WHEN f.title THEN o.title ELSE o.title || ' ' || coalesce(o.description, '') END FROM ${table} o WHERE o.rowid = m.r)`).join(" ")} END, f.how)` : "";
   // The joins are written in the order they are to run in (CROSS JOIN, and + to keep an index out of it): SQLite cannot know
   // how many texts a word is in, and its own guesses took seconds. It also copies a step into each step that reads it, and
   // new versions refuse a query that comes to 1,000 tables that way: so each is read as seldom as can be, and the words are one
@@ -626,7 +628,7 @@ export async function acrossNotices(db: Database | undefined, asked: {terms: Ter
   const passing = `eligible(n, d, a, r) AS MATERIALIZED (${eligible.join(" UNION ALL ")}),`, passingParams = lists.flatMap(({params}) => params);
   const exact = steps ? symbolSteps(terms, {checked: checkedPages, newest: {params: passingParams, sql: `
       ${passing}
-      recent(t, d) AS MATERIALIZED (SELECT nf.text_id, max(e.d) FROM eligible e CROSS JOIN notice_files nf ON nf.notice_id = e.n WHERE +nf.text_id IN (SELECT t FROM bare) GROUP BY 1),`}}) : undefined;
+      recent(t, d) AS MATERIALIZED (SELECT nf.text_id, max(e.d) FROM eligible e CROSS JOIN notice_files nf ON nf.notice_id = e.n WHERE nf.text_id IS NOT NULL GROUP BY 1),`}}) : undefined;
   const {passing: passes, others} = checkedPages;
   const everyExact = exact?.has("rowid") ?? "";
   const search = `
@@ -638,13 +640,12 @@ export async function acrossNotices(db: Database | undefined, asked: {terms: Ter
       size(ranks) AS MATERIALIZED (SELECT count(id) <= ? FROM (SELECT rowid AS id FROM passages_fts WHERE passages_fts MATCH ? AND ${text("rowid")} IN (SELECT t FROM mine)${everyExact} LIMIT ?)),
 
       ${signed ? `rated(id, r) AS MATERIALIZED (SELECT p.id, exact_rank(p.packed, ?, ${R.near}) FROM (SELECT rowid AS id FROM passages_fts
-        WHERE passages_fts MATCH ? AND (SELECT ranks FROM size) AND ${text("rowid")} IN (SELECT t FROM wanted)${everyExact}) h CROSS JOIN passages p ON p.id = h.id),
-      hits(id, t, s, m) AS MATERIALIZED (SELECT id, ${text("id")}, r ->> 0, ${text("id")} IN (SELECT t FROM mine) FROM rated),
-      close(id) AS MATERIALIZED (SELECT id FROM rated WHERE r ->> 1),` : `hits(id, t, s, m) AS MATERIALIZED (SELECT rowid, ${text("rowid")}, -bm25(passages_fts), ${text("rowid")} IN (SELECT t FROM mine) FROM passages_fts
+        WHERE passages_fts MATCH ? AND (SELECT ranks FROM size)${terms.without?.symbols.length ? ` AND ${text("rowid")} IN (SELECT t FROM wanted)` : ""}${everyExact}) h CROSS JOIN passages p ON p.id = h.id),
+      hits(id, t, s, m, near) AS MATERIALIZED (SELECT id, ${text("id")}, r ->> 0, ${text("id")} IN (SELECT t FROM mine), r ->> 1 FROM rated),` : `hits(id, t, s, m) AS MATERIALIZED (SELECT rowid, ${text("rowid")}, -bm25(passages_fts), ${text("rowid")} IN (SELECT t FROM mine) FROM passages_fts
         WHERE passages_fts MATCH ? AND (SELECT ranks FROM size) AND ${text("rowid")} IN (SELECT t FROM wanted)),
       close(id) AS MATERIALIZED (${several ? "SELECT rowid FROM passages_fts WHERE passages_fts MATCH ? AND (SELECT ranks FROM size)" : "SELECT 0 WHERE 0"}),`}
       placed(id, t, s, m, near, pages, k) AS MATERIALIZED (SELECT id, t, s, m, near, count(id) OVER (PARTITION BY t), row_number() OVER (PARTITION BY t ORDER BY near DESC, s DESC, id)
-        FROM (SELECT id, t, s, m, ${several ? "id IN (SELECT id FROM close)" : "1"} AS near FROM hits)),
+        FROM (SELECT id, t, s, m, ${signed ? "near" : several ? "id IN (SELECT id FROM close)" : "1"} AS near FROM hits)),
       picked(id, t, s, m, near, pages) AS MATERIALIZED (SELECT id, t, s / max(CASE WHEN m THEN s END) OVER (), m, near, pages
         FROM (SELECT id, t, s, m, near, pages FROM placed WHERE k <= ${R.perText} ORDER BY m DESC, k, s DESC LIMIT ?)),
 
@@ -657,7 +658,7 @@ export async function acrossNotices(db: Database | undefined, asked: {terms: Ter
         * CASE WHEN c.notices > ${R.common} THEN sqrt(${R.common} * 1.0 / c.notices) ELSE 1 END * CASE WHEN c.aside THEN ${R.aside} ELSE 1 END, c.notices FROM common c CROSS JOIN texts x ON x.id = c.t WHERE c.m),
 
       said(n, title, extra) AS MATERIALIZED (SELECT n, title, ${R.title} * title + ${R.described} * described
-        FROM (SELECT m.n, sum(f.title) * 1.0 / ${matches.length} AS title, sum(NOT f.title) * 1.0 / ${matches.length} AS described FROM (${said.join(" UNION ALL ")}) f CROSS JOIN matched m ON m.r = +f.r AND m.a = +f.a WHERE (SELECT ranks FROM size) GROUP BY m.n)),
+        FROM (SELECT m.n, sum(f.title) * 1.0 / ${matches.length} AS title, sum(NOT f.title) * 1.0 / ${matches.length} AS described FROM (${said.join(" UNION ALL ")}) f CROSS JOIN matched m ON m.r = +f.r AND m.a = +f.a WHERE (SELECT ranks FROM size)${saidExact} GROUP BY m.n)),
       about(n, d, a, title, extra) AS MATERIALIZED (SELECT m.n, m.d, m.a, coalesce(s.title, 0), coalesce(s.extra, 0) FROM matched m LEFT JOIN said s ON s.n = m.n),
       claimed(n, id, v, notices, taken) AS MATERIALIZED (SELECT n, id, v, notices, n <> first_value(n) OVER (PARTITION BY w ORDER BY v DESC, d DESC, n)
         FROM (SELECT o.n, w.id, w.w, w.v + b.extra AS v, w.notices, b.d FROM weighed w CROSS JOIN own o ON o.t = w.t CROSS JOIN about b ON b.n = o.n)),

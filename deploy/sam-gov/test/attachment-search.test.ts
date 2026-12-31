@@ -75,6 +75,10 @@ test("across notices: a word with a symbol finds only itself, and leaves out onl
   // Nothing passes the filters, or nothing has it at all.
   assert.deepEqual([(await across("C#", {active: filters({naics_codes: ["111"]})})).elsewhere, (await across("OASIS#")).elsewhere], [true, false]);
   assert.deepEqual((await across("C++", {rankedPages: 0})).order, "newest");
+  // Some versions of SQLite refuse a query whose steps, each copied into those that read it, come to 1,000 tables.
+  const most = {agency: "Department of Defense", naics_codes: ["333517", "5415"], psc_codes: ["D3"], set_aside_codes: ["SBA", "NONE"], notice_types: ["Solicitation"], posted_from: "2026-10-01"};
+  assert.equal((await across("C++ C# .NET OASIS+ 50% R&D $5,000 lathe Python firm -F# -\"A+\" -bond", {active: filters(most), archived: filters(most, true)})).total, 0);
+  assert.deepEqual(ids(await across("C++ C# .NET OASIS+ 50% R&D $5,000 lathe Python firm -F# -\"A+\" -bond", {archived: every})), [SIGNS]);
 });
 
 test("across notices: when more pages could have a symbol than are read, the newest notices' are, and the answer has the numbers", async () => {
