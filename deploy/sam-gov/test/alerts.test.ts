@@ -1482,6 +1482,18 @@ test("7: agency % and _ match literally, never as wildcards", async () => {
   assert.doesNotMatch(w.sent[0].html, /Wildcard bait/);
 });
 
+test("a saved alert on Labor is not sent laboratories", async () => {
+  const w = world([
+    notice(1, {department: "LABOR, DEPARTMENT OF", title: "Job training"}),
+    notice(2, {office: "AIR FORCE RESEARCH LABORATORY", title: "Laser bench"}),
+  ]);
+  w.addActive("a@example.com", {naics: "541512"}, {filters_json: JSON.stringify({agency: "Labor"}), summary: "Labor"});
+  await runNightlyAlerts(w.env, w.deps);
+  assert.equal(w.sent.length, 1);
+  assert.match(w.sent[0].html, /Job training/);
+  assert.doesNotMatch(w.sent[0].html, /Laser bench/);
+});
+
 test("8: office state must be a US state, DC, territory or military code", async () => {
   for (const ok of ["VA", "dc", "PR", "gu", "AE", "AP", "MP"]) {
     assert.equal(normalizeAlertFilters({officeState: ok}).filters.office_state, ok.toUpperCase());

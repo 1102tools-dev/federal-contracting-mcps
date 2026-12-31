@@ -29,6 +29,18 @@ const ABBREVIATIONS: Record<string, string[]> = {
   GEN: ["GENERAL"], FED: ["FEDERAL"], CORP: ["CORPS"], VAMC: ["VA", "MEDICAL", "CENTER"], NCO: ["NETWORK", "CONTRACTING"],
 };
 
+/** More words users cut short in agency names. */
+const SHORTENED: Record<string, string[]> = {
+  COMM: ["COMMISSION", "COMMAND"], DEF: ["DEFENSE"], INFO: ["INFORMATION"], INST: ["INSTITUTE"], OFF: ["OFFICE"],
+  PROG: ["PROGRAM"], SEC: ["SECURITY"], TRANS: ["TRANSPORTATION"], VET: ["VETERANS"], ENVIRON: ["ENVIRONMENTAL"],
+};
+
+/** The full words a shortened word (upper case) begins: ADMIN -> ADMINISTRATION, LAB -> LABORATORY (never LABOR). */
+export function abbreviatedWords(word: string): string[] {
+  const full = Object.hasOwn(ABBREVIATIONS, word) && ABBREVIATIONS[word].length === 1 ? ABBREVIATIONS[word] : [];
+  return [...full, ...(Object.hasOwn(SHORTENED, word) ? SHORTENED[word] : [])].filter(w => w.startsWith(word));
+}
+
 /** Words of a name: upper case, punctuation dropped, abbreviations spelled out, plurals made singular. */
 export function nameTokens(text: string): string[] {
   const out: string[] = [];
