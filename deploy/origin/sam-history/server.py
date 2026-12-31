@@ -393,7 +393,7 @@ def _any_form(word: str) -> str:
     return f"(?:{JOINED})?".join(out)
 
 
-# A number with commas, and its decimals. Not the end of a list such as 2026,250,300 or 52.219,252.
+# A number with commas, and its decimals. Not the end of a list such as 2026,250,300 or 52.219,252. As in sam_attachments_index.py.
 _GROUPED = re.compile(r"(?<![0-9])(?<![0-9][.,])([0-9]{1,3}(?:,[0-9]{3})+)(?![0-9])(?:\.[0-9]+)?")
 
 
@@ -438,10 +438,6 @@ class _Term:
         # with the symbols that touch it.
         self.mark = b"" if joins else max((run[0] for gap in gaps for run in re.finditer(r"([^ ])\1*", gap)), key=len, default="").encode()
         touching = lambda gap: "" if joins or "&" in gap else gap
-        self.number = None
-        if self.group and len(words) == 1 and re.fullmatch("[0-9]+", words[0][0]):
-            # The number first: Python looks for plain text much faster than for what is before it.
-            self.number = re.compile(rb"%b(?![0-9A-Za-z])(?<![0-9A-Za-z]%b)" % ((words[0][0].encode(),) * 2))
         written = [len(forms) == 1 and not (_LIGATURE.search(forms[0]) or self.group and not forms[0].isdigit()) for forms in words]  # in one way only
         whole = [touching(gaps[i].rpartition(" ")[2]) + forms[0] + touching(gaps[i + 1].partition(" ")[0]) for i, forms in enumerate(words) if written[i]]
         self.piece = max(whole, key=lambda piece: (any(not char.isalnum() for char in piece), len(piece)), default="")
@@ -504,24 +500,6 @@ class _Term:
 
     def is_in(self, folded: str) -> bool:
         return next(self._own_spans(folded), None) is not None
-
-    def is_in_raw(self, raw: bytes) -> bool:
-        """The same of a text not yet read as text. A number by itself is nearly always found, or not, without that."""
-        if self.number:
-            text, unsure = None, b"\xef\xbc" in raw or b"\xf0\x9d\x9f" in raw  # digits of another width or type
-            for found in self.number.finditer(raw, 0, len(raw) if (end := raw.find(b"\x1d")) < 0 else end):
-                before, after = raw[found.start() - 1:found.start()], raw[found.end():found.end() + 1]
-                if before > b"\x7f" or after > b"\x7f":  # part of a letter, or of a dash or space
-                    unsure = True
-                elif before not in (b",", b".") and after != b",":
-                    return True
-                else:
-                    text = text or raw.decode("latin-1")
-                    if not _part_of_number(text, *found.span()):
-                        return True
-            if not unsure:
-                return False
-        return self.may_be_in(raw) and self.is_in(_fold(raw.decode("utf-8")))
 
 
 @functools.lru_cache(maxsize=256)
@@ -587,22 +565,6 @@ def _exact_words(packed: bytes, wanted: str, unwanted: str, seen: _Seen | None =
                 seen[term, packed] = spans
                 has |= bit
     return has
-
-
-def _text_has(known: set[tuple[int, int, str]], text: int, which: int, hows: str, packed: bytes | None) -> int:
-    """Whether a text has a passage with one of some terms, or, with `which` -1, one with all of them, asked of one passage after another.
-    Without `packed`: whether one asked before had it, so that the text's others need not be read. A passage read for one term is
-    looked through for the others too."""
-    asked = (text, which, hows)
-    if packed is None or asked in known:
-        return int(asked in known)
-    raw, terms = zlib.decompress(packed), _terms(hows)
-    if which < 0:
-        if all(term.is_in_raw(raw) for term in terms):
-            known.update((text, place, hows) for place in range(-1, len(terms)))
-    else:
-        known.update((text, place, hows) for place, term in enumerate(terms) if (text, place, hows) not in known and term.is_in_raw(raw))
-    return int(asked in known)
 
 
 def _exact_text(text: str | None, how: str | None) -> int:
@@ -764,34 +726,57 @@ def _over_page_ends(words: str) -> list[str]:
     return [" ".join([*each[:cut], *(NEXT_PAGE + word for word in each[cut:])]) for cut in range(max(1, len(each) - NEXT_WORDS), len(each))]
 
 
+NUMBER_MARK = "\ue001"  # as in sam_attachments_index.py
+
+
+def _number_marks(words: str) -> list[str]:
+    """The words the index has for a page where a number at the start or end of a phrase is only part of longer ones with commas (number_marks
+    in sam_attachments_index.py)."""
+    each = _fold(_plain_characters(words)).split()
+    few = lambda word, least: word.isascii() and word.isdigit() and least <= len(word) <= 3
+    if len(each) == 1:
+        return [NUMBER_MARK + each[0]] if few(each[0], 1) else []
+    marks = []
+    if each and few(each[0], 3) and not each[1].isdigit():
+        marks.append(f"{NUMBER_MARK}{each[0]}{NUMBER_MARK}{each[1]}")
+    if each and few(each[-1], 1) and not each[-2].isdigit():
+        marks.append(f"{each[-2]}{NUMBER_MARK}{each[-1]}{NUMBER_MARK}")
+    return marks
+
+
 def _widened(conn: sqlite3.Connection, statements: list[tuple[str, list[Any]]]) -> tuple[list[tuple[str, list[Any]]], bool]:
     """The statements with each phrase of their queries also in its other forms, but only those that some attachment has: nearly every query
-    stays as it is. And whether one of those forms goes over a page's end. In a search across notices, a phrase on more than COMMON_PAGES
-    pages is not looked for over page ends: that found no other notice for any of 25 common phrases (December 2026),
-    but makes the search slower and changes its order."""
-    known: dict[str, str] = {}
+    stays as it is. A phrase that begins or ends with a number leaves out the pages that have it only as part of longer ones, if the index has any
+    marked so; but not in a query that ends in a space, which is about pages found before (ofFound in deploy/sam-gov/src/attachment-search.ts).
+    And whether one of those forms goes over a page's end. In a search across notices, a phrase on more than COMMON_PAGES pages is not looked for
+    over page ends: that found no other notice for any of 25 common phrases (December 2026), but makes the search slower and changes its order."""
+    known: dict[str, tuple[str, str]] = {}
     ranked = any("bm25(" in sql or "exact_rank(" in sql for sql, _ in statements)
 
     def has(match: str, pages: int = 1) -> bool:
         return conn.execute("SELECT count(*) FROM (SELECT 1 FROM passages_fts WHERE passages_fts MATCH ? LIMIT ?)", (match, pages)).fetchone()[0] >= pages
 
-    def phrase(found: re.Match[str]) -> str:
+    any_of = lambda matches: f"({' OR '.join(matches)})" if len(matches) > 1 else matches[0]
+
+    def phrase(found: re.Match[str], again: bool) -> str:
         whole, words, star = found[0], found[1], found[2]
         if whole not in known:
             spelled = [words, *_other_forms(words, star)]
-            held = [match for form in spelled[1:] if has(match := f'"{form}"{star}')]
+            same, over = [whole, *(match for form in spelled[1:] if has(match := f'"{form}"{star}'))], []
             if " " in words.strip() and not (ranked and has(whole, COMMON_PAGES)):
-                held += [match for form in spelled for over in _over_page_ends(form) if has(match := f'"{over}"{star}')]
-            known[whole] = f"({' OR '.join([whole, *held])})" if held else whole
-        return known[whole]
+                over = [match for form in spelled for each in _over_page_ends(form) if has(match := f'"{each}"{star}')]
+            marks = [] if star else [match for mark in _number_marks(words) if has(match := f'"{mark}"')]
+            all_of_them = any_of([*same, *over])
+            known[whole] = (any_of([f"({any_of(same)} NOT {any_of(marks)})", *over]) if marks else all_of_them, all_of_them)
+        return known[whole][again]
 
     def query(text: str) -> str:
         # NEAR takes phrases only.
-        out, at = "", 0
+        out, at, widen = "", 0, functools.partial(phrase, again=text.endswith(" "))
         for near in _NEAR.finditer(text):
-            out += _QUOTED.sub(phrase, text[at:near.start()]) + _plain_characters(near[0])
+            out += _QUOTED.sub(widen, text[at:near.start()]) + _plain_characters(near[0])
             at = near.end()
-        return out + _QUOTED.sub(phrase, text[at:])
+        return out + _QUOTED.sub(widen, text[at:])
 
     def param(value: Any) -> Any:
         if not isinstance(value, str) or '"' not in value:
@@ -809,7 +794,7 @@ def _widened(conn: sqlite3.Connection, statements: list[tuple[str, list[Any]]]) 
         return value
 
     widened = [(sql, [param(value) for value in params] if " MATCH " in sql else params) for sql, params in statements]
-    return widened, any(NEXT_PAGE in query for query in known.values())
+    return widened, any(NEXT_PAGE in query for query, _ in known.values())
 
 
 def _index_connection() -> sqlite3.Connection:
@@ -838,7 +823,6 @@ def _index_connection() -> sqlite3.Connection:
                                       ("exact_spans", 3, _exact_spans), ("exact_rank", 3, functools.partial(_exact_rank, seen=seen)),
                                       ("exact_snippet", 6, functools.partial(_exact_snippet, seen=seen))):
             conn.create_function(name, takes, function, deterministic=True)
-        conn.create_function("text_has", 4, functools.partial(_text_has, set()))
         conn.set_authorizer(_authorizer(INDEX_ALLOWED_TABLES))
     except BaseException:
         conn.close()

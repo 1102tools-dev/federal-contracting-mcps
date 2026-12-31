@@ -3,7 +3,6 @@
 The Worker's own tests ask SQLite, which takes anything. The server refuses tables and functions it does not list, and then a
 backup answers, or, for archived notices, nothing does."""
 import datetime as dt
-import functools
 import hashlib
 import importlib.util
 import json
@@ -207,9 +206,11 @@ WHOLE = {"250": ["250 gallons", "qty 250", "It is 250.", "250, 300 and 400", "(2
          "171": ["NIST SP 800-171"], "440-RS024-8": ["P/N 440-RS024-8"], "440": ["P/N 440-RS024-8"], "000": ["PIN 000."], "12": ["12 of them"]}
 
 
-@pytest.mark.parametrize("knows", [True, False])
-def test_a_number_is_not_found_as_part_of_one_with_commas(server, tmp_path, monkeypatch, knows):
+@pytest.mark.parametrize("marked", [True, False])
+def test_a_number_is_not_found_as_part_of_one_with_commas(server, tmp_path, monkeypatch, marked):
     index = _index_module()
+    if not marked:  # as an index from before number_marks
+        monkeypatch.setattr(index, "_with_marks", index.indexed_words)
     writer = index._Writer(tmp_path / "index.sqlite")
     typed = [(words, text) for words, texts in WHOLE.items() for text in texts]
     for text in sorted({text for _, text in typed}):
@@ -224,19 +225,26 @@ def test_a_number_is_not_found_as_part_of_one_with_commas(server, tmp_path, monk
         for place, one in enumerate([grouped, *dict.fromkeys(notice.values())]):
             row = {"notice_id": one, "title": "x", "solicitation_number": f"N-{one}", "notice_type": "Solicitation", "naics_code": "332420", "is_latest": 1, "row_hash": "h", "posted_date": day(1), "posted_at": f"{day(1)} 10:00:{place:02}"}
             db.execute(f"INSERT INTO opportunities ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", list(row.values()))
-    if not knows:  # as a server from before this function: the search is made without it
-        monkeypatch.setattr(sqlite3, "connect", functools.partial(sqlite3.connect, factory=_WithoutTextHas))
     more = {"naics_codes": ["332420"], "limit": 50}
     words = [*WHOLE, "500", "008", "675", "1", '-"250" ceiling', '"or 250"']
     across = dict(zip(words, search(server, [{"keywords": one, **more} for one in words])))
     assert [one for one in across.values() if one["error"]] == []
     for one, text in typed:
         assert notice[text] in across[one]["ids"], (one, text)
-    if not knows:
-        assert all("text_has" in refused for one in across.values() for refused in one["refused"]) and grouped in across["250"]["ids"]
-        return
     assert [one["refused"] for one in across.values() if one["refused"]] == []
+    # In one notice the pages themselves are read, whatever the index has.
+    inside = search(server, [{"keywords": f'{one} ceiling "$500,000"', "solicitation_number": f"N-{notice[text]}"} for one, text in typed]
+                    + [{"keywords": '250 000 500 12 008 675 "or 250" "$1,250,000" 250,000', "solicitation_number": f"N-{grouped}"}])
+    assert [one for one in inside if one["refused"] or one["error"]] == []
+    for (one, text), answer in zip(typed, inside):
+        assert answer["words"][one.strip('"')] == 1 and answer["words"]["$500,000"] == 1, (one, text)
+    assert inside[-1]["words"] == {"250": 0, "000": 0, "500": 0, "12": 0, "008": 0, "675": 0, "or 250": 0, "$1,250,000": 1, "250,000": 1}
+    if not marked:
+        assert grouped in across["250"]["ids"] and grouped not in across['-"250" ceiling']["ids"] and all(across["250"]["snippets"])
+        return
     assert [one for one in words if grouped in across[one]["ids"]] == ['-"250" ceiling']
+    shown = dict(zip(across["250"]["ids"], across["250"]["snippets"]))
+    assert shown[notice["250 gallons"]].rstrip().endswith("250 gallons")
     assert all(across[one]["total"] == 0 for one in ("500", "008", "675", "1", '"or 250"'))
     assert not {notice[text] for text in WHOLE["250"]} & set(across['-"250" ceiling']["ids"])
 
@@ -246,19 +254,6 @@ def test_a_number_is_not_found_as_part_of_one_with_commas(server, tmp_path, monk
     answers = search(server, [{"keywords": one, **more, "include_archived": True} for one in both])
     assert [(one["refused"], one["error"]) for one in answers] == [([], None)] * len(both)
     assert {one["args"]["keywords"]: one["total"] for one in answers} == both
-
-    inside = search(server, [{"keywords": f'{one} ceiling "$500,000"', "solicitation_number": f"N-{notice[text]}"} for one, text in typed]
-                    + [{"keywords": '250 000 500 12 008 675 "$1,250,000" 250,000', "solicitation_number": f"N-{grouped}"}])
-    assert [one for one in inside if one["refused"] or one["error"]] == []
-    for (one, text), answer in zip(typed, inside):
-        assert answer["words"][one.strip('"')] == 1 and answer["words"]["$500,000"] == 1, (one, text)
-    assert inside[-1]["words"] == {"250": 0, "000": 0, "500": 0, "12": 0, "008": 0, "675": 0, "$1,250,000": 1, "250,000": 1}
-
-
-class _WithoutTextHas(sqlite3.Connection):
-    def create_function(self, name, *args, **more):
-        if name != "text_has":
-            super().create_function(name, *args, **more)
 
 
 def test_the_index_shows_a_text_as_get_opportunity_does():

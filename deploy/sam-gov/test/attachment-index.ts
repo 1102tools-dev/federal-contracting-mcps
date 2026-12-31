@@ -62,15 +62,16 @@ const SIGNED: Record<string, (...args: any[]) => string | number | null> = {
     return has.length ? JSON.stringify([has.length, Number(new Set(has.map(([, , which]) => which)).size === JSON.parse(hows).length)]) : null;
   },
   exact_snippet: (packed, hows, open, close, cut) => {
-    const text = unpacked(packed), [from, to] = places(text, hows)[0];
+    const text = unpacked(packed), [first] = places(text, hows);
+    if (!first) return "";
+    const [from, to] = first;
     return `${from > 60 ? cut : ""}${text.slice(from > 60 ? from - 60 : 0, from)}${open}${text.slice(from, to)}${close}${text.slice(to, to + 60)}${to + 60 < text.length ? cut : ""}`;
   },
 };
 
 /** The origin server's connection (_index_connection in deploy/origin/sam-history/server.py). Titles are "x" but for these, and so is
- * the rest of a notice but for what `more` says of it. Without `filled`, as while symbol_words lacks some texts, and without `numbers` a
- * server from before text_has. `file`: another index. */
-export function origin(titles: Record<string, string> = {}, more: Record<string, Record<string, string | number>> = {}, {filled = true, numbers = true, file = at("fixtures/attachment-index/index.sqlite").pathname} = {}): Database & {asked: string[]; sqlite: DatabaseSync} {
+ * the rest of a notice but for what `more` says of it. Without `filled`, as while symbol_words lacks some texts. `file`: another index. */
+export function origin(titles: Record<string, string> = {}, more: Record<string, Record<string, string | number>> = {}, {filled = true, file = at("fixtures/attachment-index/index.sqlite").pathname} = {}): Database & {asked: string[]; sqlite: DatabaseSync} {
   const sqlite = new DatabaseSync(":memory:");
   const [open, close] = MARKS;
   sqlite.exec("PRAGMA trusted_schema = ON");
@@ -92,15 +93,6 @@ export function origin(titles: Record<string, string> = {}, more: Record<string,
     return filled && !all.includes(null) ? JSON.stringify(all) : null;
   });
   for (const [name, answer] of Object.entries(SIGNED)) sqlite.function(name, {deterministic: true, varargs: true}, answer);
-  const known = new Set<string>();
-  if (numbers) sqlite.function("text_has", (text, which, hows, packed) => {
-    const asked = `${text} ${which} ${hows}`;
-    if (packed !== null) {
-      const has = new Set(places(unpacked(packed), hows).map(([, , place]) => place));
-      if (Number(which) < 0 ? has.size === JSON.parse(String(hows)).length : has.has(Number(which))) known.add(asked);
-    }
-    return Number(known.has(asked));
-  });
   sqlite.exec(`ATTACH '${file}' AS idx; ATTACH ':memory:' AS active; ATTACH ':memory:' AS archive`);
   for (const [name, file] of [["active", "../schema.sql"], ["archive", "../history-schema.sql"]]) {
     const table = name === "active" ? "opportunities" : "archived_opportunities";

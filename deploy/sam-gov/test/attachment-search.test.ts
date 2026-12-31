@@ -1,13 +1,10 @@
 // fixtures/attachment-index/index.sqlite is made by the job's own code from bundles.json there
 // (tests/test_sam_attachments_index.py, which also checks that it is what that code makes).
 import assert from "node:assert/strict";
-import {DatabaseSync} from "node:sqlite";
 import {beforeEach, test} from "node:test";
-import {deflateSync} from "node:zlib";
 import {acrossNotices, attachmentIndexDb, attachmentTerms, insideNotice, insideShared, type Filters} from "../src/attachment-search.ts";
 import {boxHealth} from "../src/box-first.ts";
 import type {Database} from "../src/public-types.ts";
-import {HistoryOriginError} from "../src/remote-sqlite.ts";
 import {buildQuery} from "../src/tools.ts";
 import {A, B, C, D, E, indexWith, N1, N2, N3, N4, N5, N6, N7, N8, MIXED, origin, PLAIN, shownText, SIGNS} from "./attachment-index.ts";
 
@@ -83,47 +80,25 @@ test("terms: a number without commas that could be part of one with them is mark
   const marked = (typed: string) => attachmentTerms(typed).words.map(({how: {group}}) => Boolean(group));
   for (const typed of ["250", "(250)", "250.", "5", "000", "250.00", '"250 gallons"', '"qty 250"', '"option year 1"']) assert.deepEqual(marked(typed), [true], typed);
   for (const typed of ["2026", "541512", "SF-1449", "52.211-12", "800-171", "440-RS024-8", "250-300", "24/7", "250*", "$250", "250%", "250,000", "8(a)", "A-10", "services", '"30 days"', '"100 1/2 inch"', '"25 of 2026"']) assert.ok(!marked(typed)[0], typed);
-  assert.deepEqual(attachmentTerms('lathe -"250" -bond').without, {words: ["250", "bond"], match: '"bond"', symbols: [], numbers: [{match: '"250"', how: {words: [["250"]], gaps: ["", ""], star: false, group: true}}]});
+  assert.deepEqual(attachmentTerms('lathe -"250" -bond').without, {words: ["250", "bond"], match: '("250" OR "bond")', symbols: [], plain: [{match: '"250"', how: {words: [["250"]], gaps: ["", ""], star: false, group: true}}, {match: '"bond"', how: {words: [["bond"]], gaps: ["", ""], star: false}}]});
 });
 
-test("a number is not found as part of a longer one, in either mode, and a server without text_has still answers", async () => {
-  const page = (page: number, text: string) => ({page, at: page * 1000, text});
-  const [LONG, WHOLE] = ["2a".repeat(16), "2b".repeat(16)];
+// Across notices the index says so, which the server asks for (tests/test_sam_across_notices_origin.py).
+test("a number is not found as part of a longer one in a notice, and is shown where it is by itself", async () => {
+  const [LONG, WHOLE] = ["2a".repeat(16), "2b".repeat(16)], pad = "of a kind that any vendor may offer ".repeat(12);
+  const page = (text: string) => ({page: 1, at: 0, text});
   const more = {[LONG]: {naics_code: "332420"}, [WHOLE]: {naics_code: "332420"}};
-  const file = indexWith(LONG, [{filename: "long.pdf", chars: 3000, passages: [page(1, "A tank for $1,250,000 or $250,000."), page(2, "Tank, 500 each.")]}]);
-  const whole = (path: string) => {
-    const sqlite = new DatabaseSync(path), text = "Up to $250,000 for a tank of 250 gallons.", id = 6_000 * 65_536;
-    sqlite.prepare("INSERT INTO notices VALUES (?, 'x')").run(WHOLE);
-    sqlite.prepare("INSERT INTO notice_files VALUES (?, 0, 'whole.pdf', 'ok', ?, 6000)").run(WHOLE, text.length);
-    sqlite.prepare("INSERT INTO texts VALUES (6000, ?, ?, 1)").run(Buffer.from("whole"), text.length);
-    sqlite.prepare("INSERT INTO passages VALUES (?, 1, 0, ?, ?)").run(id, text.length, deflateSync(text));
-    sqlite.prepare("INSERT INTO passages_fts (rowid, text) VALUES (?, ?)").run(id, text);
-    sqlite.close();
-  };
-  whole(file);
-  const only = {active: filters({naics_codes: ["332420"]})};
-  const found = async (words: string, numbers = true) => ids(await across(words, only, numbers ? origin({}, more, {file}) : old())).sort();
-  /** As the origin server answers when it does not know a function. */
-  const old = () => {
-    const db = origin({}, more, {file, numbers: false});
-    return {...db, batch: (all: any) => db.batch!(all).catch(error => {throw new HistoryOriginError("history_origin_http", "refused", 400, `{"error":"${error.message}"}`);})} as Database;
-  };
-  for (const [words, notices] of [["250", [WHOLE]], ["tank 250", [WHOLE]], ["250 gallons", [WHOLE]], ["000", []], ["1", []], ["500", [LONG]], ["tank 500", [LONG]], ['tank -"250"', [LONG]],
-    ['"tank of 250"', [WHOLE]], ["250,000", [LONG, WHOLE]], ["$250,000", [LONG, WHOLE]], ["tank", [LONG, WHOLE]]] as const) assert.deepEqual(await found(words), notices, words);
-  const [{files: [first]}] = (await across("250", only, origin({}, more, {file}))).notices;
-  assert.match(first.snippet, /250 gallons/);
-  // Not on one page: 500 is on the second, with the tank, and 250 is not on it.
-  assert.equal((await across("250 500", only, origin({}, more, {file}))).total, 0);
-  assert.deepEqual([await found("250", false), await found('tank -"250"', false), await found('tank -"900"', false)], [[LONG, WHOLE], [], [LONG, WHOLE]]);
-
-  // With a symbol, and with archived notices too: SQLite takes the whole query.
-  for (const [words, notices] of [["$250,000 250", [WHOLE]], ['$250,000 -"250"', [LONG]], ['$250,000 tank "of 250" -"500" -"900"', [WHOLE]], ['tank 250 -"$900"', [WHOLE]], ['250 tank "250 gallons" -bond -"500"', [WHOLE]]] as const)
-    for (const filled of [true, false]) assert.deepEqual(ids(await across(words, {...only, archived: every}, origin({}, more, {file, filled}))), notices, words);
-
-  for (const [notice, count] of [[LONG, 0], [WHOLE, 1]] as const) {
+  const long = indexWith(LONG, [{filename: "long.pdf", chars: 3000, passages: [page("A tank for $1,250,000 or $250,000.")]}]);
+  const whole = indexWith(WHOLE, [{filename: "whole.pdf", chars: 3000, passages: [page(`Up to $250,000 for a tank ${pad}of 250 gallons.`)]}]);
+  for (const [notice, file, count, word] of [[LONG, long, 0, "tank"], [WHOLE, whole, 1, "gallons"]] as const) {
     const answer = await insideNotice(origin({}, more, {file}), {noticeId: notice, terms: attachmentTerms('250 tank "$250,000"')}) as any;
     assert.deepEqual([answer.files[0].matches_by_word["250"], answer.files[0].matches_by_word["$250,000"]], [count, 1]);
+    const without = await insideNotice(origin({}, more, {file}), {noticeId: notice, terms: attachmentTerms(`${word} -"250" -bond`)}) as any;
+    assert.equal(without.passages_total, 1 - count);
   }
+  const shown = async (file: string, words: string) => (await across(words, {active: filters({naics_codes: ["332420"]})}, origin({}, more, {file}))).notices[0].files[0].snippet;
+  assert.match(await shown(whole, "250"), /of 250 gallons/);
+  assert.match(await shown(long, "250"), /250,000/);  // an index from before the marks: found as before, and shown
 });
 
 test("across notices: a word with a symbol finds only itself, and leaves out only itself", async () => {
