@@ -240,7 +240,7 @@
         "keywords": {
           "type": "string",
           "maxLength": 300,
-          "description": "Words that must all appear in one attachment, anywhere in it; with notice_id or solicitation_number, each word or phrase is looked for separately. Put phrases in double quotes, e.g. \"period of performance\". A word finds only itself, and with notice_id or solicitation_number its plural or singular too; for all its endings end it with *, e.g. subcontract*. Put a minus or NOT before a word or quoted phrase to leave out attachments that have it, e.g. travel -lodging; with notice_id or solicitation_number, it leaves out passages."
+          "description": "Words that must all appear in one attachment, anywhere in it; with notice_id or solicitation_number, each word or phrase is looked for separately. Put phrases in double quotes, e.g. \"period of performance\". A word finds only itself, and with notice_id or solicitation_number its plural or singular too; for all its endings end it with *, e.g. subcontract*. The symbols +, #, %, $, & and @, and a dot in front of a word, must be in the text as typed, e.g. C++, 50% or .NET (not ASP.NET). Put a minus or NOT before a word or quoted phrase to leave out attachments that have it, e.g. travel -lodging; with notice_id or solicitation_number, it leaves out passages."
         },
         "notice_id": {
           "type": "string",

@@ -6,7 +6,7 @@ import {acrossNotices, attachmentIndexDb, attachmentTerms, insideNotice, insideS
 import {boxHealth} from "../src/box-first.ts";
 import type {Database} from "../src/public-types.ts";
 import {buildQuery} from "../src/tools.ts";
-import {A, B, C, D, E, N1, N2, N3, N4, N5, N6, N7, N8, origin, shownText} from "./attachment-index.ts";
+import {A, B, C, D, E, N1, N2, N3, N4, N5, N6, N7, N8, MIXED, origin, PLAIN, shownText, SIGNS} from "./attachment-index.ts";
 
 const every: Filters = {where: ["o.is_latest = 1"], params: []};
 const filters = (args: Record<string, unknown>, archivedTable = false): Filters => {
@@ -33,6 +33,108 @@ test("terms: words, phrases, minus and NOT, and nothing typed is query syntax", 
   assert.deepEqual(terms('text:x* OR) "a""b" 52.212-4'), [['"text x"', '"OR"', '"a"', '"b"', '"52 212 4"'], null]);
   assert.throws(() => attachmentTerms("-women"), /only says what to leave out/);
   assert.throws(() => attachmentTerms('"" ...'), /no searchable words/);
+});
+
+test("terms: symbols that touch a word stay with it, other punctuation does not", () => {
+  const typed = (words: string) => attachmentTerms(words).words.map(({word, symbols, how: {words, gaps}}) => [word, symbols, words.flat().join(" "), gaps]);
+  assert.deepEqual(typed('C++ "C#" .NET, (OASIS+) "50%"? $5,000. R&D @navy'), [
+    ["C++", true, "C", ["", "++"]], ["C#", true, "C", ["", "#"]], [".NET", true, "NET", [".", ""]], ["OASIS+", true, "OASIS", ["", "+"]], ["50%", true, "50", ["", "%"]],
+    ["$5,000", true, "5 000", ["$", " ", ""]], ["R&D", true, "R D", ["", "&", ""]], ["@navy", true, "navy", ["@", ""]]]);
+  assert.deepEqual(typed('"C++ developer" "the .NET, page" "**C++**"'), [["C++ developer", true, "C developer", ["", "++ ", ""]], ["the .NET, page", true, "the NET page", ["", " .", " ", ""]], ["C++", true, "C", ["", "++"]]]);
+  for (const plain of ["52.211-12", "follow-on", "site_visit", "contractor's", "24/7", "8(a)", "insurance.", '"insurance?"', "(insurance)", "...insurance", "R & D", "[insurance],", "insur*", "'insurance'", "<insurance>", "`insurance`"]) {
+    const terms = attachmentTerms(plain);
+    assert.deepEqual([terms.words.some(({symbols}) => symbols), terms.ignored], [false, []], plain);
+  }
+  // A minus before a symbol is a minus before a word.
+  for (const out of ["-C++", '-"C++"', "NOT C++"]) assert.deepEqual([attachmentTerms(`lathe ${out}`).without?.words, attachmentTerms(`lathe ${out}`).without?.symbols.length], [["C++"], 1], out);
+  assert.deepEqual(attachmentTerms("lathe -.NET -bond").without, {words: [".NET", "bond"], match: '"bond"', symbols: [{match: '"NET"', how: {words: [["NET"]], gaps: [".", ""], star: false}}]});
+  assert.deepEqual(attachmentTerms("\u00a7508 >50% <b> 3\u00b0").ignored, [{symbols: "\u00a7", typed: "\u00a7508"}, {symbols: ">", typed: ">50%"}, {symbols: "\u00b0", typed: "3\u00b0"}]);
+});
+
+/** What is typed, and which of the three notices have it. */
+const SYMBOLS: [string, string[]][] = [
+  ['"C++"', [SIGNS, MIXED]], ["c++", [SIGNS, MIXED]], ["C#", [SIGNS]], ["C", [SIGNS, PLAIN, MIXED]], [".NET", [SIGNS]], ["net", [SIGNS, PLAIN]], ["ASP.NET", [PLAIN]],
+  ['"OASIS+"', [SIGNS]], ["OASIS", [SIGNS, PLAIN]], ['"50%"', [SIGNS]], ["50", [SIGNS, PLAIN, MIXED]], ["0.50%", [PLAIN]], ["$5,000", [SIGNS]], ["R&D", [SIGNS]], ['"R D"', [SIGNS, PLAIN]], ["lathe@example.gov", [SIGNS]],
+  ['"C++ developer"', [MIXED]], ['"at least 50% of the work"', [SIGNS]], ["C++ C# lathe", [SIGNS]],
+  ['lathe -"C++"', [PLAIN]], ["lathe -C++", [PLAIN]], ["Python -C++", [PLAIN]], ["lathe NOT C#", [PLAIN, MIXED]], ['OASIS -"OASIS+"', [PLAIN]], ["lathe -.NET", [PLAIN, MIXED]], ["C -C++", [PLAIN]], ["C++ -OASIS+", [MIXED]], ["lathe -C# -developer", [PLAIN]],
+  ["52.222-50", [MIXED]], ["lathe_control", [MIXED]], ["develop*", [MIXED]], ["lathe -clean*", [SIGNS, MIXED]], ["lathe NOT smith", [SIGNS, MIXED]], ["Python?", [SIGNS, PLAIN]],
+];
+
+test("across notices: a word with a symbol finds only itself, and leaves out only itself", async () => {
+  for (const [typed, notices] of SYMBOLS) {
+    const found = await across(typed);
+    assert.deepEqual([ids(found).filter(id => [SIGNS, PLAIN, MIXED].includes(id)).sort(), found.total], [notices, ids(found).length], typed);
+    if (/[+#%$&]|\.N/.test(typed)) assert.equal(found.total, notices.length, typed);
+  }
+  const {notices: [first]} = await across("C++", {limit: 1});
+  assert.match(first.files[0].snippet, /C\+\+/);
+  // Page 1 of its file has only a lone C.
+  const [mixed] = (await across('"C++" developer')).notices;
+  assert.deepEqual(mixed.files.map(({pages_found, page}) => [pages_found, page]), [[1, 2]]);
+  assert.deepEqual([(await across("C++", {limit: 1, offset: 1})).notices.length, (await across("C++", {offset: 2})).notices.length, (await across("C++", {offset: 2})).total], [1, 0, 2]);
+  // Nothing passes the filters, or nothing has it at all.
+  assert.deepEqual([(await across("C#", {active: filters({naics_codes: ["111"]})})).elsewhere, (await across("OASIS#")).elsewhere], [true, false]);
+  assert.deepEqual((await across("C++", {rankedPages: 0})).order, "newest");
+  // Some versions of SQLite refuse a query whose steps, each copied into those that read it, come to 1,000 tables.
+  const most = {agency: "Department of Defense", naics_codes: ["333517", "5415"], psc_codes: ["D3"], set_aside_codes: ["SBA", "NONE"], notice_types: ["Solicitation"], posted_from: "2026-10-01"};
+  assert.equal((await across("C++ C# .NET OASIS+ 50% R&D $5,000 lathe Python firm -F# -\"A+\" -bond", {active: filters(most), archived: filters(most, true)})).total, 0);
+  assert.deepEqual(ids(await across("C++ C# .NET OASIS+ 50% R&D $5,000 lathe Python firm -F# -\"A+\" -bond", {archived: every})), [SIGNS]);
+});
+
+const unfilled = () => origin({}, {}, {filled: false});
+
+test("across notices: the table of words with symbols and the pages themselves give the same answers", async () => {
+  for (const [typed] of SYMBOLS) for (const more of [{}, {limit: 1}, {active: filters({naics_codes: ["333517"]}), archived: every}]) {
+    const {could_have: _, checked: __, ...table} = await across(typed, more), {could_have: ___, checked: ____, ...pages} = await across(typed, more, unfilled());
+    assert.deepEqual(table, pages, typed);
+  }
+  // With the table one search is made of the index, and without it a second one; words without symbols never ask for it.
+  const [table, pages, plain] = [origin(), unfilled(), origin()];
+  await across("C++ lathe", {}, table);
+  await across("C++ lathe", {}, pages);
+  await across("lathe -bond", {}, plain);
+  const searches = ({asked}: {asked: string[]}) => asked.filter(sql => sql.includes("eligible")).map(sql => sql.includes("symbol_words"));
+  assert.deepEqual([searches(table), searches(pages), searches(plain)], [[true], [true, false], [false]]);
+  // Only pages with C++ are looked at.
+  const {could_have, checked} = await across("C++");
+  assert.deepEqual([could_have, checked], [2, 2]);
+});
+
+test("across notices: when more pages could have a symbol than are read, the newest notices' are, and the answer has the numbers", async () => {
+  const few = {checkedPages: {passing: 2, others: 0}};
+  const found = await across("C++", few, unfilled());
+  assert.ok(found.checked === 2 && found.could_have > 2);
+  assert.deepEqual([ids(found), found.notices[0].same_wording], [[MIXED], null]);
+  const all = await across("C++", {}, unfilled());
+  assert.ok(all.checked === all.could_have && all.could_have === found.could_have);
+  // With those of notices that do not pass the filters unread, how many share the wording is not known.
+  const lathes = {active: filters({naics_codes: ["333517"]})};
+  assert.deepEqual((await across("C#", lathes, unfilled())).notices.map(({same_wording}) => same_wording), [0]);
+  // One whose C++ was not read for is not shown with it.
+  assert.deepEqual(ids(await across("lathe -C++", {checkedPages: {passing: 1, others: 0}}, unfilled())), [PLAIN]);
+});
+
+test("inside one notice: a word with a symbol counts, shows and leaves out only itself", async () => {
+  for (const [typed, notices] of SYMBOLS.filter(([typed]) => attachmentTerms(typed).words.length === 1 && !attachmentTerms(typed).without)) {
+    for (const id of [SIGNS, PLAIN, MIXED]) {
+      const found = await inside(id, typed);
+      assert.deepEqual([found.files.length, found.words_not_found.length], notices.includes(id) ? [1, 0] : [0, 1], `${typed} in ${id}`);
+    }
+  }
+  const {files: [file]} = await inside(SIGNS, "C++ C# C .NET OASIS+ 50%");
+  assert.deepEqual(file.matches_by_word, {"C++": 1, "C#": 1, C: 5, ".NET": 1, "OASIS+": 1, "50%": 1});
+  const text = shownText(SIGNS, 0);
+  for (const typed of ["C++", "C#", ".NET", "OASIS+", "50%"]) {
+    const {files: [{passages}]} = await inside(SIGNS, typed);
+    assert.deepEqual([passages.length, passages[0].found_at], [1, text.toLowerCase().indexOf(typed.toLowerCase())], typed);
+    assert.ok(text.startsWith(passages[0].snippet.replace(/^\.\.\.|\.\.\.$/g, "").slice(0, 30), passages[0].match_offset), typed);
+  }
+  assert.deepEqual((await inside(MIXED, "lathe -C++ -hovercraft")).files.map(({passages, passages_left_out}) => [passages.map(({page}) => page), passages_left_out]), [[[1], 1]]);
+  assert.equal((await inside(PLAIN, "lathe -C++")).passages_left_out, 0);
+  // Plurals: of the word at the end, not of one with a symbol after it.
+  const plural = await insideNotice(origin(), {noticeId: MIXED, terms: attachmentTerms('"C++ developer" clauses', {plurals: true})});
+  assert.ok(plural.state === "ok");
+  assert.deepEqual(plural.files[0].matches_by_word, {"C++ developer": 2, clauses: 1});
 });
 
 test("inside one notice: exact phrases with file, page and place in the text", async () => {

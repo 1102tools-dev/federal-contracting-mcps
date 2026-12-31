@@ -20,6 +20,7 @@ for (const args of JSON.parse(searches)) {
   const answer: any = await handleMessage({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "search_attachments", arguments: args}}, env, trace);
   const said = answer.result.structuredContent;
   out.push({args, backend: trace.backend ?? null, refused: [...asked], error: said.error ?? null, total: said.total_matches ?? null,
+    words: said.results?.[0]?.attachments[0].matches_by_word ?? null, snippets: (said.results ?? []).map(({attachments: [{snippet, passages}]}: any) => snippet ?? passages[0].snippet), notes: said.notes ?? [], ids: (said.results ?? []).map(({notice_id}: any) => notice_id),
     found: (said.results ?? []).map(({notice_id, archived}: any) => [notice_id[0], Boolean(archived)])});
 }
 process.stdout.write(`\n@@${JSON.stringify(out)}`);
