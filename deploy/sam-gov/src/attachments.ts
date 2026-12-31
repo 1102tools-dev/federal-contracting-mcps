@@ -313,11 +313,14 @@ export function isMostlyWords(text: string): boolean {
 
 const isRemovedPage = (text: string) => text.trimStart().startsWith(UNREADABLE_PAGE_TEXT);
 
+const withoutCarriage = (raw: string) => raw.replace(/\u0000/g, "").replace(/\r\n?/g, "\n").replace(/[\uf0a7\uf0b7\uf076]/g, "•");
+const trimLines = (text: string) => text.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+
 /** Cleans extracted text and replaces pages of glyph codes with a marker; a file whose every page is
  *  glyph codes comes back empty, so it is labeled no_text_extracted. */
 export function cleanAttachmentTextDetailed(raw: string | undefined | null): CleanedAttachmentText {
   if (!raw) return {text: "", unreadable_pages: 0, page_markers: 0};
-  const base = raw.replace(/\u0000/g, "").replace(/\r\n?/g, "\n").replace(/[\uf0a7\uf0b7\uf076]/g, "•");
+  const base = withoutCarriage(raw);
   // Most files have no control, private-use or unassigned characters: nothing to judge page by page.
   const parts = SUSPECT.test(base) || SHIFTED_HINT.test(base) || VIEWER_PLACEHOLDER.test(base) || base.includes(UNREADABLE_PAGE_TEXT) ? base.split(PAGE_MARKER_SPLIT) : [base];
   let unreadable = 0;
@@ -351,10 +354,7 @@ export function cleanAttachmentTextDetailed(raw: string | undefined | null): Cle
     }
     if (unreadable && !readable && !parts[0].trim()) return {text: "", unreadable_pages: unreadable, page_markers: 0};
   }
-  const text = parts.join("")
-    .replace(/[ \t]+\n/g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+  const text = trimLines(parts.join(""));
   return {text, unreadable_pages: unreadable, page_markers: text.match(PAGE_MARKER_COUNT)?.length ?? 0};
 }
 
@@ -537,6 +537,9 @@ export function attachmentTextNotes(file: RawAttachmentFile, text: string): stri
   return notes;
 }
 
+/** Whether a file's notes say that it was too long to be read whole. */
+export const wasCut = (notes?: string[]): boolean => Boolean(notes?.some(note => CUT_NOTE.test(note)));
+
 /** Builds a lightweight manifest (no file text). */
 export function buildAttachmentManifest(bundle: RawAttachmentBundle, fallbackNoticeId?: string): AttachmentManifest {
   const files = Array.isArray(bundle.files) ? bundle.files : [];
@@ -595,6 +598,33 @@ export function attachmentPassageContext(bundle: RawAttachmentBundle, index: num
       return {...(sheet === undefined ? {} : {sheet: sheet.trim()}), ...(slide ?? slideNotes ? {slide: Number(slide ?? slideNotes)} : {}), ...(says.length ? {notes: says} : {})};
     }),
   };
+}
+
+/** Left out when places in two forms of a text are matched: what cleaning a page takes out, moves or turns into a space. */
+const NOT_SOLID = /[\s\u0001-\u001f\u007f-\u009f\uf020]/;
+
+/** Places in a file's text as the attachment index counts them, in the text get_opportunity shows. The index has pages of glyph codes as
+ *  they are stored, where here a note stands for them, so whatever follows such a page is somewhere else. `chars`: the length the index
+ *  gives the text. A place on a page that is not shown becomes that page's beginning. */
+export function shownPlaces(bundle: RawAttachmentBundle, index: number, chars: number, places: number[]): number[] {
+  const raw = bundle.files?.[index]?.text;
+  const {text} = getCleanedFile(bundle, index, raw);
+  if (text.length === chars || !raw) return places;
+  if (!text) return places.map(() => 0);
+  const read = trimLines(withoutCarriage(raw));
+  const [from, to] = [read, text].map(all => [0, ...[...all.matchAll(PAGE_MARKER_COUNT)].map(({index}) => index)]);
+  // The index is of another text: it can be a little behind the files.
+  if (read.length !== chars || from.length !== to.length) return places;
+  return places.map(place => {
+    const page = from.filter(start => start <= place).length - 1;
+    const shown = text.slice(to[page], to[page + 1]), stored = read.slice(from[page], from[page + 1]);
+    if ([UNREADABLE_PAGE_TEXT, VIEWER_PLACEHOLDER_PAGE_TEXT].some(note => shown.includes(note) && !stored.includes(note))) return to[page];
+    let before = 0;
+    for (let i = from[page]; i < place; i++) if (!NOT_SOLID.test(read[i])) before++;
+    let at = 0;
+    for (; at < shown.length; at++) if (!NOT_SOLID.test(shown[at]) && before-- === 0) break;
+    return to[page] + at;
+  });
 }
 
 /** Resolves a single file by 0-based index or filename (exact, then case-insensitive). */

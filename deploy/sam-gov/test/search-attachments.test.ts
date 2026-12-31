@@ -5,13 +5,13 @@ import {DatabaseSync} from "node:sqlite";
 import {beforeEach, test} from "node:test";
 import {gzipSync} from "node:zlib";
 import {ATTACHMENT_SEARCH_TOO_LONG, ATTACHMENT_SEARCH_UNAVAILABLE, attachmentTerms} from "../src/attachment-search.ts";
-import {attachmentPassageContext, clearAttachmentBundleCache, IMAGE_PAGE_TEXT} from "../src/attachments.ts";
+import {attachmentPassageContext, clearAttachmentBundleCache, cleanAttachmentText, extractAttachmentFileSlice, IMAGE_PAGE_TEXT, shownPlaces, UNREADABLE_PAGE_TEXT, VIEWER_PLACEHOLDER_PAGE_TEXT} from "../src/attachments.ts";
 import {boxHealth} from "../src/box-first.ts";
 import {handleMessage} from "../src/index.ts";
 import {HistoryOriginError} from "../src/remote-sqlite.ts";
 import {sameSecondKey, sameSecondVersions} from "../src/same-second.ts";
 import {HANDLERS, searchAttachments} from "../src/tools.ts";
-import {A, B, bundles, C, D, E, N1, N2, N3, N4, N5, N6, N7, N8, origin, PLAIN, SCANNED, shownText, SIGNS} from "./attachment-index.ts";
+import {A, B, bundles, C, D, E, indexWith, N1, N2, N3, N4, N5, N6, N7, N8, origin, PLAIN, SCANNED, shownText, SIGNS} from "./attachment-index.ts";
 
 const NOW = new Date("2026-12-30T12:00:00Z");
 const [BARE, OLD] = ["ab".repeat(16), "cd".repeat(16)];
@@ -574,4 +574,101 @@ test("symbols: those matched change the answer, and those ignored are said", asy
   const end = "Add a filter or another word to have more of them read.";
   assert.deepEqual(noted(await search({keywords: "C++"}, {index: cut}), /^Only [\d,]+ of/), [`Only 200,000 of the 392,075 attachment pages that could have "C++" were read for it, those of the newest notices, so some notices may be missing. ${end}`]);
   assert.deepEqual(noted(await search({keywords: "lathe -C++"}, {index: cut}), /^Only [\d,]+ of/), [`Only 200,000 of the 392,075 attachment pages that could have "C++" were read for it, those of the newest notices, so some notices listed may have it. ${end}`]);
+});
+
+/** A notice of its own whose stored files are these, in the index as the job puts them there. */
+const EXTRA = "ef".repeat(16);
+function extra(files: {filename: string; text: string; passages: {page?: number; at: number; text: string}[]; status?: string; chars?: number}[]) {
+  const texts = files.map(({text}) => text);
+  const index = origin({}, {}, {file: indexWith(EXTRA, files.map(({filename, text, passages, chars = text.length}, i) => (texts.indexOf(text) < i ? {filename, chars, same: texts.indexOf(text)} : {filename, chars, passages})))});
+  const db = notices();
+  db.sqlite.prepare("UPDATE opportunities SET notice_id = ? WHERE notice_id = ?").run(EXTRA, BARE);
+  const bundle = {notice_id: EXTRA, files: files.map(({filename, text, status = "ok"}) => ({filename, text, status, extractor_version: 2, text_rev: 1}))};
+  return {bundle, ask: (args: object): Promise<any> => searchAttachments(db, {notice_id: EXTRA, ...args} as any, NOW, undefined, undefined, bucket({[EXTRA]: bundle}), index)};
+}
+
+test("after a page that is not shown, match_offset is still where get_opportunity has the words", async () => {
+  const codes = "\u0001\u0002\u0003\u0004 ".repeat(200).trim(), viewer = "To view the full contents of this document, you need a later version of the PDF viewer.";
+  const pages = ["Cover page", codes, "The boiler is inspected \u0003\nby the plant engineer.", viewer, "Payment is monthly."];
+  const text = pages.map((page, i) => `--- Page ${i + 1} ---\n${page}`).join("\n\n").replace(/ +\n/g, "\n");
+  const places = pages.map((page, i) => ({page: i + 1, at: text.indexOf(page), text: page}));
+  const {ask, bundle} = extra([{filename: "specs.pdf", text, passages: places}]);
+  assert.ok(cleanAttachmentText(text).length !== text.length);
+  const [file] = (await ask({keywords: "boiler engineer monthly viewer"})).results[0].attachments;
+  assert.equal(file.chars, cleanAttachmentText(text).length);
+  const read = (offset: number) => extractAttachmentFileSlice(bundle as any, {index: 0}, {offset, maxChars: 200})!.text;
+  assert.deepEqual(file.passages.map(({page}: any) => page), [3, 4, 5]);
+  const [boiler, hidden, payment] = file.passages.map(({match_offset}: any) => read(match_offset));
+  assert.ok(boiler.startsWith("The boiler is inspected"));
+  assert.ok(payment.startsWith("Payment is monthly."));
+  // What is on a page that is not shown leads to the note in its place.
+  assert.ok(hidden.startsWith(`--- Page 4 ---\n${VIEWER_PLACEHOLDER_PAGE_TEXT}`));
+  const after = text.indexOf("engineer");
+  assert.ok(read(shownPlaces(bundle as any, 0, text.length, [after])[0]).startsWith("engineer."));
+  assert.ok(read(shownPlaces(bundle as any, 0, text.length, [text.indexOf(codes) + 9])[0]).startsWith(`--- Page 2 ---\n${UNREADABLE_PAGE_TEXT}`));
+  // An index of another text than the file's: its places stay.
+  assert.deepEqual(shownPlaces(bundle as any, 0, text.length + 7, [after]), [after]);
+});
+
+test("a workbook cut short says so when a word is not found, and not when all are", async () => {
+  const text = `=== Sheet: Calls ===\n${Array.from({length: 500}, (_, i) => `call ${i + 1} | pump`).join("\n")}\n... [truncated >500 rows]`;
+  const {ask} = extra([{filename: "calls.xlsx", text, passages: [{at: 11, text: "Calls    \ncall 1 | pump"}]}, {filename: "notes.txt", text: "valve", passages: [{at: 0, text: "valve"}]}]);
+  const note = `1 of this notice's 2 attachments was too long to be read whole, so part of it was not searched: calls.xlsx. Open it on its SAM.gov page: https://sam.gov/opp/${EXTRA}/view`;
+  const none = await ask({keywords: "23010978"});
+  assert.deepEqual([none.total_matches, none.notes[0], none.notes[1]], [0, `Not found in any of this notice's attachments that have text: "23010978".`, note]);
+  assert.ok((await ask({keywords: "valve 23010978"})).notes.includes(note));
+  const found = await ask({keywords: "valve pump"});
+  assert.ok(!found.notes.some((note: string) => note.includes("too long")));
+  assert.ok(found.results[0].attachments[0].notes.some((note: string) => note.startsWith("[This file is too long to be read whole. Left out: rows after 500 on sheet Calls.")));
+});
+
+test("files with the same text as another one are named, found or not", async () => {
+  const file = (filename: string, text: string) => ({filename, text, passages: [{at: 0, text}]});
+  const {ask} = extra([file("a.txt", "valve"), file("b.txt", "pump"), file("copy of a.txt", "valve"), file("b.txt", "pump")]);
+  const note = "2 of this notice's 4 attachments have the same text as another one, so that text was searched once: attachment_index 2 (same as 0) and 3 (same as 1).";
+  for (const keywords of ["valve", "hovercraft"]) assert.ok((await ask({keywords})).notes.includes(note), keywords);
+  const one = extra([file("a.txt", "valve"), file("c.txt", "valve")]);
+  assert.ok((await one.ask({keywords: "valve"})).notes.includes("1 of this notice's 2 attachments has the same text as another one, so that text was searched once: attachment_index 1 (same as 0)."));
+});
+
+test("across notices: OR between the words is said to be ignored; in one notice it does what it says", async () => {
+  const said = (found: any) => found.notes.filter((note: string) => note.startsWith("OR was ignored"));
+  const note = "OR was ignored: every word in keywords is required. To find notices with any one of the words, search for each in a call of its own.";
+  assert.deepEqual(said(await across({keywords: "insurance OR hovercraft"})), [note]);
+  assert.deepEqual(said(await across({keywords: '"zero trust" OR "small business"'})), [note]);
+  for (const keywords of ["insurance hovercraft", '"insurance OR hovercraft"', "insurance or hovercraft", "ORDER"]) assert.deepEqual(said(await across({keywords})), [], keywords);
+  const inside = await search({keywords: "insurance OR hovercraft", notice_id: A});
+  assert.deepEqual([said(inside), inside.total_matches], [[], 1]);
+});
+
+test("across notices: when the filters leave out all that has the words, the advice is true of words on different pages too", async () => {
+  const apart = await across({keywords: "computing hulls", naics_codes: ["111"]});
+  assert.equal(apart.total_matches, 0);
+  says(apart, "The other filters, or what is left out by default, leave out every notice with an attachment that has every word, and in those attachments the words are never all on the same page or part of it. Try fewer words.");
+  assert.ok(!apart.notes.some((note: string) => note.startsWith("The keywords match")));
+  says(await across({keywords: "C++ lathe", naics_codes: ["111"], include_archived: true, include_earlier_versions: true}), "The other filters leave out every notice with an attachment that has every word, and in those attachments the words may not be all on the same page or part of it. Try fewer words, or change or remove a filter.");
+  says(await across({keywords: "C++", naics_codes: ["111"]}), "The keywords match attachments, but the other filters");
+});
+
+test("a solicitation number typed without an ending such as _1 searches the notices that have one too", async () => {
+  const [base, next] = ["36C24626B0041", "36C24626B0041_1"];
+  const both = sharing({[BARE]: {posted: "2026-10-23", type: "Presolicitation", number: base}, [A]: {posted: "2026-12-18", type: "Solicitation", number: next}});
+  for (const solicitation_number of [base, "36C246-26-B-0041", base.toLowerCase()]) {
+    const found = await both.ask({keywords: '"zero trust architecture"', solicitation_number});
+    assert.deepEqual([found.results.map(({notice_id}: any) => notice_id), found.notes[0]], [[A], "2 notices share this solicitation number, counting those with an ending such as _1; the 1 with searchable attachment text was searched."], solicitation_number);
+  }
+  // Typed with its ending, only that one.
+  const exact = await both.ask({keywords: '"zero trust architecture"', solicitation_number: next});
+  assert.deepEqual([exact.total_matches, exact.notes.some((note: string) => SHARED_NOTE.test(note))], [1, false]);
+  // Both have text.
+  const two = sharing({[E]: {posted: "2026-10-23", type: "Presolicitation", number: base}, [A]: {posted: "2026-12-18", type: "Solicitation", number: "36C24626B0041_0002"}});
+  assert.deepEqual((await two.ask({keywords: "insurance", solicitation_number: base})).results.map(({notice_id}: any) => notice_id), [A, E]);
+  // Posted only with an ending.
+  const only = sharing({[A]: {posted: "2026-12-18", type: "Solicitation", number: next}});
+  const found = await only.ask({keywords: "insurance", solicitation_number: base});
+  assert.deepEqual([found.results.map(({notice_id}: any) => notice_id), found.data_as_of], [[A], "2026-12-30"]);
+  await assert.rejects(only.ask({keywords: "insurance", solicitation_number: "36C24626B0042"}), /No notice with solicitation number "36C24626B0042"/);
+  // A short number or a name is no such number.
+  const short = sharing({[A]: {posted: "2026-12-18", type: "Solicitation", number: "27_01"}});
+  await assert.rejects(short.ask({keywords: "insurance", solicitation_number: "27"}), /No notice with/);
 });

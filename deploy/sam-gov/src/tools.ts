@@ -19,6 +19,8 @@ import {
   PARTLY_UNREADABLE_STATUS,
   type AttachmentsBucket,
   type RawAttachmentBundle,
+  shownPlaces,
+  wasCut,
 } from "./attachments.ts";
 import {sameSecondVersions} from "./same-second.ts";
 import {changedWords} from "./word-diff.ts";
@@ -182,9 +184,9 @@ export const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        keywords: {type: "string", maxLength: 300, description: "Words that must all appear in one attachment, anywhere in it; with notice_id or solicitation_number, each word or phrase is looked for separately. Put phrases in double quotes, e.g. \"period of performance\". A word finds only itself, and with notice_id or solicitation_number its plural or singular too; for all its endings end it with *, e.g. subcontract*. The symbols +, #, %, $, & and @, and a dot in front of a word, must be in the text as typed, e.g. C++, 50% or .NET (not ASP.NET). Put a minus or NOT before a word or quoted phrase to leave out attachments that have it, e.g. travel -lodging; with notice_id or solicitation_number, it leaves out passages."},
+        keywords: {type: "string", maxLength: 300, description: "Words that must all appear in one attachment, anywhere in it; with notice_id or solicitation_number, each word or phrase is looked for separately. Put phrases in double quotes, e.g. \"period of performance\". A word finds only itself, and with notice_id or solicitation_number its plural or singular too (for a word in all capitals, e.g. DOE, not its plural); for all its endings end it with *, e.g. subcontract*. The symbols +, #, %, $, & and @, and a dot in front of a word, must be in the text as typed, e.g. C++, 50% or .NET (not ASP.NET). Put a minus or NOT before a word or quoted phrase to leave out attachments that have it, e.g. travel -lodging; with notice_id or solicitation_number, it leaves out passages."},
         notice_id: {type: "string", pattern: "^[0-9a-fA-F]{32}$", description: "Search only this notice's attachments: its 32-character SAM.gov notice ID, from search_opportunities or an earlier answer."},
-        solicitation_number: {type: "string", maxLength: 100, description: "Search only the attachments of notices with this solicitation number, matched with or without its dashes. Used when notice_id is not given."},
+        solicitation_number: {type: "string", maxLength: 100, description: "Search only the attachments of notices with this solicitation number, matched with or without its dashes and an ending such as _1. Used when notice_id is not given."},
         max_passages: {type: "integer", minimum: 1, maximum: 100, default: DEFAULT_PASSAGES, description: `Most passages to return from each attachment. Works only with notice_id or solicitation_number. Default ${DEFAULT_PASSAGES}.`},
         ...ATTACHMENT_FILTERS,
         limit: {type: "integer", minimum: 1, maximum: 50, default: 10, description: "Notices per call, 1 to 50."},
@@ -3220,6 +3222,18 @@ async function noticeFor(db: Database, args: Args, now: Date, historyDb?: Databa
   return await getOpportunity(db, which, now, historyDb, historyDbOlder) as Row;
 }
 
+/** Whether OR stands between the words, outside quotes. In one notice each word is looked for separately, which is what it asks for. */
+const eitherWord = (args: Args): boolean => /(?<!\S)OR(?!\S)/.test(String(args.keywords).replace(/["\u201c\u201d][^"\u201c\u201d]*["\u201c\u201d]/g, " "));
+const EVERY_WORD = "OR was ignored: every word in keywords is required. To find notices with any one of the words, search for each in a call of its own.";
+
+/** Endings some offices, most of all the VA, add to the number of a notice when they post its next stage or post it again. */
+const NUMBER_ENDINGS = [..."12345"].map(digit => `_${digit}`).concat([..."123"].flatMap(digit => [`_0${digit}`, `_00${digit}`, `_000${digit}`]));
+/** The spellings of a solicitation number, and for one typed without such an ending, those with it. */
+function numbersToSearch(typed: string): string[] {
+  const forms = solicitationNumberForms(typed), plain = typed.replace(/-/g, "");
+  return /^(?=.*\d)[A-Za-z0-9]{8,}$/.test(plain) ? [...forms, ...NUMBER_ENDINGS.map(ending => plain + ending)] : forms;
+}
+
 /** search_attachments across notices: one result for each notice that passes the filters and has every word in one attachment. */
 async function searchAcross(db: Database, args: Args, terms: Terms, keywordNotes: string[], now: Date, historyDb?: Database, historyDbOlder?: Database, indexDb?: Database): Promise<Row> {
   if (int(args, "max_passages", DEFAULT_PASSAGES, 1, 100) !== DEFAULT_PASSAGES) throw new ToolError("max_passages requires notice_id or solicitation_number.");
@@ -3266,6 +3280,7 @@ async function searchAcross(db: Database, args: Args, terms: Terms, keywordNotes
   const next = found.notices.length && end < total && end <= MAX_OFFSET ? end : null;
   const miss = total ? undefined : await agencyMissNote(db, [str(args, "agency", 200) ?? ""]);
   const switches = [...(archived || bool(args, "include_past_deadlines") ? [] : ["include_past_deadlines"]), ...(archived || !shards.length ? [] : ["include_archived"]), ...(bool(args, "include_earlier_versions") ? [] : ["include_earlier_versions"])];
+  const byDefault = switches.length ? ", or what is left out by default," : "", orSet = switches.length ? `, or set ${switches.join(", ").replace(/, (?=\w+$)/, " or ")} to true,` : "";
   const windowStart = new Date(now.getTime() - 90 * 86_400_000).toISOString().slice(0, 10);
   const signed = terms.words.filter(({symbols}) => symbols).map(({word}) => word);
   return {
@@ -3276,12 +3291,13 @@ async function searchAcross(db: Database, args: Args, terms: Terms, keywordNotes
       ...(!found.notices.length && total ? [`offset ${offset} is past the last of ${total} matches.`] : []),
       ...(found.order === "newest" ? ["The words are on too many attachment pages to rank, so notices are listed newest first. For the best match first, add a filter or search for a longer phrase."] : []),
       ...(found.checked < found.could_have ? [`Only ${found.checked.toLocaleString("en-US")} of the ${found.could_have.toLocaleString("en-US")} attachment pages that could have ${quotedList(signed.length ? signed : terms.without!.words, " or ")} were read for it, those of the newest notices, so some notices ${signed.length ? "may be missing" : "listed may have it"}. Add a filter or another word to have more of them read.`] : []),
-      ...keywordNotes, ...q.notes,
+      ...keywordNotes, ...(eitherWord(args) ? [EVERY_WORD] : []), ...q.notes,
       ...(bool(args, "include_archived") && !archived ? ["Archived notice history is not configured on this instance; showing active notices only."] : []),
       ...([date(args, "posted_from"), date(args, "posted_to")].some(day => day && day < windowStart) ? [`Attachments are read for notices in a rolling 90-day window, so notices posted before ${windowStart} are not in these results.`] : []),
       ...(miss ? [miss.note] : []),
-      ...(total || apart || miss ? [] : found.elsewhere
-        ? [`The keywords match attachments, but the other filters${switches.length ? ", or what is left out by default," : ""} leave out every notice that has them. Change or remove a filter${switches.length ? `, or set ${switches.join(", ").replace(/, (?=\w+$)/, " or ")} to true,` : ""} rather than ${switches.length ? "change " : ""}the keywords.`]
+      ...(total || apart || miss ? [] : found.elsewhere === "together"
+        ? [`The keywords match attachments, but the other filters${byDefault} leave out every notice that has them. Change or remove a filter${orSet} rather than ${switches.length ? "change " : ""}the keywords.`]
+        : found.elsewhere ? [`The other filters${byDefault} leave out every notice with an attachment that has every word, and in those attachments the words ${found.elsewhere === "apart" ? "are never" : "may not be"} all on the same page or part of it. Try fewer words${found.elsewhere === "apart" ? "" : `, or change or remove a filter${orSet}`.replace(/,$/, "")}.`]
         : terms.words.length > 1 ? ["Nothing matched: every word in keywords is required, all in one attachment. Try fewer words."] : []),
       ...(repeats ? [`${repeats} ${repeats === 1 ? "notice matches" : "notices match"} only in the same words or files as ones listed before ${repeats === 1 ? "it" : "them"}, such as a standard clause or form; ${repeats === 1 ? "it comes last, marked" : "they come last, each marked"} repeat.`] : []),
       ...(apart ? [`${apart}${total ? " more" : ""} ${apart === 1 ? "notice has" : "notices have"} every word in one attachment but never on the same page or part of it, so ${apart === 1 ? "it is" : "they are"} neither listed nor counted. Try fewer words to see ${apart === 1 ? "it" : "them"}.`] : []),
@@ -3310,6 +3326,8 @@ interface Look {
   missing: number;
   names: string[];
   partly: string[];
+  /** The names of files too long to be read whole. */
+  cut: string[];
 }
 function lookOf(notice: Row, found: Inside, bundle: RawAttachmentBundle | null): Look {
   const link = publicLink(notice.notice_id);
@@ -3323,17 +3341,20 @@ function lookOf(notice: Row, found: Inside, bundle: RawAttachmentBundle | null):
   const withoutText = found.without_text.map(file => ({...file, status: listed(file.attachment_index, file.filename)?.status ?? file.status}));
   const files = found.files.map(({attachment_index, filename, status, chars, passages_left_out, passages, ...file}) => {
     const now = listed(attachment_index, filename);
-    const context = now && bundle ? attachmentPassageContext(bundle, attachment_index, passages.map(({found_at}) => found_at)) : null;
+    const [starts, matches] = [passages.map(({match_offset}) => match_offset), passages.map(({found_at}) => found_at)]
+      .map(places => (now && bundle ? shownPlaces(bundle, attachment_index, chars, places) : places));
+    const context = now && bundle ? attachmentPassageContext(bundle, attachment_index, matches) : null;
     return {
-      attachment_index, filename, status: now?.status ?? status, chars, ...(context?.notes.length ? {notes: context.notes} : {}),
+      attachment_index, filename, status: now?.status ?? status, chars: now?.chars ?? chars, ...(context?.notes.length ? {notes: context.notes} : {}),
       ...file, ...(passages_left_out ? {passages_left_out} : {}),
-      passages: passages.map(({page, found_at: _, ...passage}, i) => ({...(page === null ? {} : {page}), ...context?.places[i], ...passage})),
+      passages: passages.map(({page, found_at: _, ...passage}, i) => ({...(page === null ? {} : {page}), ...context?.places[i], ...passage, match_offset: starts[i]})),
     };
   });
   return {
     found, link, total: (manifest?.files.length ?? found.files_searched + withoutText.length) + unread.length + later, missing: withoutText.length + unread.length + later,
     names: [...withoutText.map(({filename}) => filename), ...unread.map(({filename}) => filename), ...(later ? [`${later} not read yet`] : [])],
     partly: (manifest?.files ?? []).filter(({status, chars}) => chars > 0 && PARTLY_READ.has(status)).map(({filename}) => filename),
+    cut: (manifest?.files ?? []).filter(({notes}) => wasCut(notes)).map(({filename}) => filename),
     ...(files.length ? {result: {
       notice_id: notice.notice_id, title: notice.title, solicitation_number: notice.solicitation_number, notice_type: notice.notice_type,
       department: notice.agency.department, sub_tier: notice.agency.sub_tier, office: notice.agency.office,
@@ -3354,6 +3375,9 @@ function insideNotes(looks: Look[], terms: Terms, keywordNotes: string[], newest
   const [total, missing, partly] = [sum(({total}) => total), sum(({missing}) => missing), sum(({partly}) => partly.length)];
   const nowhere = terms.words.map(({word}) => word).filter(word => looks.every(({found}) => found.words_not_found.includes(word)));
   const files = looks.flatMap(({found}) => found.files);
+  // A file with passages says of itself that it was cut.
+  const cut = nowhere.length ? sum(({cut}) => cut.length) : 0;
+  const same = looks.flatMap(({found}) => found.same_text);
   const hidden = terms.words.map(({word}) => word).filter(word => !nowhere.includes(word) && !files.some(({passages}) => passages.some(passage => passage.words.includes(word))) && !files.some(({passages, passages_found}) => passages.length < passages_found));
   const matched = passages + leftOut;
   const [their, mode] = several ? ["these notices'", "With a solicitation number"] : ["this notice's", "With one notice"];
@@ -3370,6 +3394,8 @@ function insideNotes(looks: Look[], terms: Terms, keywordNotes: string[], newest
     ...(!total ? newest === null ? [] : [`No attachments were found for this notice. It may have none, be newly posted, or have them on another site or behind a sign-in: see its SAM.gov page: ${newest ? publicLink(newest) : looks[0].link}`]
       : missing ? [`${missing} of ${their} ${total} attachment${total === 1 ? "" : "s"} ${is} no text here, so ${it} not searched: ${namesOf(({names}) => names)}. ${open(missing, ({missing}) => missing)}`] : []),
     ...(partly ? [`Some pages of ${partly} of ${their} ${total} attachment${total === 1 ? "" : "s"} have no text here, so they were not searched: ${namesOf(({partly}) => partly)}. ${open(partly, ({partly}) => partly.length)}`] : []),
+    ...(cut ? [`${cut} of ${their} ${total} attachment${total === 1 ? "" : "s"} ${cut === 1 ? "was" : "were"} too long to be read whole, so part of ${cut === 1 ? "it" : "each"} was not searched: ${namesOf(({cut}) => cut)}. ${open(cut, ({cut}) => cut.length)}`] : []),
+    ...(same.length ? [`${same.length} of ${their} ${total} attachments ${same.length === 1 ? "has" : "have"} the same text as another one, so that text was searched once${several ? "" : `: attachment_index ${someOf(same.map(({attachment_index, as}) => `${attachment_index} (same as ${as})`), 5)}`}.`] : []),
     ...keywordNotes,
     ...(terms.without && matched ? [leftOut
       ? `Passages that mention ${quotedList(terms.without.words, " or ")} were left out: ${leftOut} of the ${matched} found. ${mode}, a minus leaves out passages, not whole attachments, and matches_by_word still counts the words in them.`
@@ -3409,7 +3435,16 @@ export async function searchAttachments(db: Database, args: Args, now = new Date
   const filters = Object.keys(ATTACHMENT_FILTERS).filter(key => !key.startsWith("include_") && ![undefined, null, ""].includes(args[key] as any) && !(Array.isArray(args[key]) && !(args[key] as unknown[]).length));
   if (filters.length) throw new ToolError(`Leave out ${inWords(filters)} with ${one}: only ${one === "notice_id" ? "that notice's attachments" : "the attachments of notices with that number"} are searched.`);
 
+  const how = {terms, perFile: most, most: Math.max(PASSAGES_SHOWN, 3 * most)};
+  const number = str(args, "solicitation_number", 100);
+  // Several notices can have the number: a sources sought, its solicitation, the award, the justification. Each amendment is a version
+  // of its notice, left out as across notices.
+  const shared = one === "notice_id" ? undefined : await insideShared(indexDb, {forms: numbersToSearch(number!), columns: SUMMARY_COLUMNS, earlier: bool(args, "include_earlier_versions"),
+    ...(historyDb ? {archivedSince: new Date(now.getTime() - 100 * 86_400_000).toISOString().slice(0, 10)} : {}), ...how});
   let notice = await noticeFor(db, args, now, historyDb, historyDbOlder);
+  // The number may be posted only with an ending.
+  const [posted] = notice.found || shared?.state !== "ok" ? [] : shared.notices;
+  if (posted) notice = {...noticeOfRow(posted.row), found: true, data_as_of: notice.data_as_of};
   if (!notice.found) {
     const asked = args.notice_id ? `ID ${String(args.notice_id).trim().toLowerCase()}` : `solicitation number ${JSON.stringify(str(args, "solicitation_number", 100))}`;
     throw new ToolError(`No notice with ${asked} is in SAM.gov's public daily file${notice.data_as_of ? ` of ${notice.data_as_of}` : ""}${historyDb ? " or the 6-year archive" : ""}. Check it against search_opportunities results.`);
@@ -3427,17 +3462,13 @@ export async function searchAttachments(db: Database, args: Args, now = new Date
     console.log(JSON.stringify({event: "attachment_search_unavailable", service: "sam-gov", error: reason}));
     return notSearched(ATTACHMENT_SEARCH_UNAVAILABLE);
   };
-  const how = {terms, perFile: most, most: Math.max(PASSAGES_SHOWN, 3 * most)};
   const bundleOf = (id: string) => fetchAttachmentBundle(attachmentsR2, id, {throwOnError: true}).catch(() => undefined);
 
-  // Several notices can have the number: a sources sought, its solicitation, the award, the justification. Each amendment is a version
-  // of its notice, left out as across notices.
-  const shared = one === "notice_id" ? undefined : await insideShared(indexDb, {forms: solicitationNumberForms(str(args, "solicitation_number", 100)!), columns: SUMMARY_COLUMNS, earlier: bool(args, "include_earlier_versions"),
-    ...(historyDb ? {archivedSince: new Date(now.getTime() - 100 * 86_400_000).toISOString().slice(0, 10)} : {}), ...how});
   if (shared && shared.state !== "ok") return unavailable(shared.reason);
   const withText = shared?.notices.filter(({inside}) => inside.files_searched) ?? [];
+  const endings = shared && numbersToSearch(number!).length > solicitationNumberForms(number!).length && (shared.sharing > shared.notices.length || shared.notices.some(({row}) => NUMBER_ENDINGS.some(ending => row.solicitation_number?.endsWith(ending))));
   const shares = shared && shared.sharing > 1 && withText.length
-    ? [`${shared.sharing} notices share this solicitation number; the ${withText.length} with searchable attachment text ${withText.length === 1 ? "was" : "were all"} searched.`] : [];
+    ? [`${shared.sharing} notices share this solicitation number${endings ? ", counting those with an ending such as _1" : ""}; the ${withText.length} with searchable attachment text ${withText.length === 1 ? "was" : "were all"} searched.`] : [];
   // What was searched is not all there is when an earlier version has text of its own.
   const earlier = shared?.earlier_with_text ?? 0;
   const [theirs, many] = [shared && shared.sharing > 1, earlier > 1];
