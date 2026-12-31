@@ -12,19 +12,29 @@ at any time: the next runs build it again. Nothing of it goes to Cloudflare.
   notices       what each notice's bundle was when it was indexed (stamp)
 
 What decides whether a text is indexed again is the text itself (its hash), so a file that is read again, corrected or put
-back is followed by itself. The words are those get_opportunity shows (served_text), so offsets are the same.
+back is followed by itself. The words are those get_opportunity shows (served_text), so offsets are the same. What the
+reader itself says in a text (without_notes) is not indexed: spaces stand in its place.
 
 Readers never wait for the writer: a new file is prepared beside the served one and put in its place by a rename. The first
 build takes several runs, goes on where it stopped, and is served only once every notice is in it.
+
+By hand, as the account the job runs as: --check BUNDLES says how many texts were indexed before the reader's notes were left out
+and are still to be looked at, and --reindex-notes BUNDLES SYNC_LOCK does that (reindex_notes).
 """
+import argparse
 import contextlib
+import fcntl
+import functools
 import gzip
 import hashlib
 import json
 import os
 import re
 import shutil
+import signal
 import sqlite3
+import subprocess
+import sys
 import time
 import zlib
 from datetime import datetime, timezone
@@ -104,6 +114,35 @@ def units(text: str) -> int:
     return len(text) if text.isascii() else len(text.encode("utf-16-le")) // 2
 
 
+# What the reader itself writes in a text (attachment_reader.py, and the older readers in sam-attachments/sync.py). Besides
+# these there are only the page markers, which no passage includes.
+_READER_NOTES = re.compile(
+    r"\[(?:This page was read from an image\.|Struck-out wording on this page was left out|This file is a marked-up copy\. Struck-out"
+    r"|An equation here was not read|This sheet is hidden in the file|This form has checkboxes\. This text lists"
+    r"|Old Word format \(\.doc\):|Unreadable text removed: this page's font|Blank cells of this sheet are left out"
+    r"|Dynamic \(XFA\) form: this page only tells|This page only tells viewers to open)[^\]\n]*\]"
+    r"|^\[This file is too long to be read whole\. Left out: [^\n]*"
+    r"|^\.\.\. \[truncated(?: >[\d,]+ rows|: \d+ additional sheets omitted[^\]\n]*)\]$"
+    r"|\[(?:foot|end)note \d+\]|\[(?:Foot|End)note \d+: "
+    r"|^=== (?:Slide \d+|Notes \d+|Filled-in values|Text boxes, content controls and nested tables) ===$", re.M)
+_SHEET = re.compile(r"^=== Sheet: (.*) ===$", re.M)  # its name is the file's own
+# Those that come after the last page, where _NOTES finds them.
+_NOTES_AFTER = re.compile(r"^--- \[(?:OCR|Unreadable text) [^\n]*\] ---$|^=== Form content \([^\n]*\) ===$", re.M)
+
+
+def _blank(note: re.Match) -> str:
+    return " " * units(note[0])
+
+
+def without_notes(text: str) -> str:
+    """A text with spaces for the reader's notes and headings, but for those after the last page. Offsets stay the same."""
+    return _SHEET.sub(lambda head: f"{'':11}{head[1]}{'':4}", _READER_NOTES.sub(_blank, text))
+
+
+def _has_notes(words: str) -> bool:
+    return any(notes.search(words) for notes in (_READER_NOTES, _SHEET, _NOTES_AFTER))
+
+
 def _cut(text: str, start: int, end: int) -> int:
     """Where to end a passage that starts at start: at a blank line, a line's end or a space, late in it."""
     limit = start + PASSAGE_CHARS
@@ -117,7 +156,8 @@ def _cut(text: str, start: int, end: int) -> int:
 
 
 def passages_of(text: str) -> Iterator[tuple[int | None, int, int, str]]:
-    """(page, at, own, text) of every passage with a letter or digit in it."""
+    """(page, at, own, text) of every passage with a letter or digit in it, without the reader's notes."""
+    text = without_notes(text)
     marks = list(_PAGE.finditer(text))
     notes = _NOTES.search(text, marks[-1].end()) if marks else None
     last = notes.start() if notes else len(text)
@@ -125,11 +165,16 @@ def passages_of(text: str) -> Iterator[tuple[int | None, int, int, str]]:
     parts += [(int(mark[1]), mark.end(), marks[i + 1].start() if i + 1 < len(marks) else last) for i, mark in enumerate(marks)]
     if notes:
         parts.append((None, last, len(text)))
+    text = _NOTES_AFTER.sub(_blank, text)
     ascii_only = text.isascii()
     counted = at = 0
     for page, start, end in parts:
         while start < end and text[start] in _SPACE:
             start += 1
+        # Of the space at its end, line ends stay; a space there stands for a note.
+        words_end = start + len(text[start:end].rstrip(_SPACE))
+        if " " in text[words_end:end]:
+            end = words_end
         while start < end:
             stop = _cut(text, start, end)
             own = text[start:stop]
@@ -181,6 +226,10 @@ def _create(path: Path) -> None:
         db.executescript(f"BEGIN;{SCHEMA}INSERT INTO meta VALUES ('schema_version', '{SCHEMA_VERSION}');COMMIT;")
 
 
+def _digest(text: str) -> bytes:
+    return hashlib.sha256(text.encode("utf-8")).digest()[:16]
+
+
 class _Writer:
     def __init__(self, path: Path) -> None:
         self.db = connect(path, write=True)
@@ -190,9 +239,11 @@ class _Writer:
         self.db.execute("INSERT INTO passages_fts (passages_fts, rank) VALUES ('hashsize', 67108864)")
         self.next_text = (self.db.execute("SELECT max(seq) FROM sqlite_sequence WHERE name = 'texts'").fetchone()[0] or 0) + 1
         self.texts_added = self.texts_removed = 0
+        # Texts numbered below notes_until were indexed with the reader's notes; reindex_notes has seen those up to notes_seen.
+        self.db.execute("INSERT OR IGNORE INTO meta VALUES ('notes_until', ?), ('notes_seen', '0')", (str(self.next_text),))
 
     def text_id(self, text: str) -> int:
-        digest = hashlib.sha256(text.encode("utf-8")).digest()[:16]
+        digest = _digest(text)
         row = self.db.execute("SELECT id FROM texts WHERE hash = ?", (digest,)).fetchone()
         if row:
             return row[0]
@@ -212,12 +263,32 @@ class _Writer:
         for number in texts:
             if self.db.execute("SELECT 1 FROM notice_files WHERE text_id = ? LIMIT 1", (number,)).fetchone():
                 continue
-            among = (number * PER_TEXT, (number + 1) * PER_TEXT)
-            self.db.execute("INSERT INTO passages_fts (passages_fts, rowid, text) "
-                            "SELECT 'delete', id, text FROM passages_text WHERE id >= ? AND id < ?", among)
-            self.db.execute("DELETE FROM passages WHERE id >= ? AND id < ?", among)
-            self.db.execute("DELETE FROM texts WHERE id = ?", (number,))
-            self.texts_removed += 1
+            self.drop(number)
+
+    def drop(self, number: int) -> None:
+        among = (number * PER_TEXT, (number + 1) * PER_TEXT)
+        self.db.execute("INSERT INTO passages_fts (passages_fts, rowid, text) "
+                        "SELECT 'delete', id, text FROM passages_text WHERE id >= ? AND id < ?", among)
+        self.db.execute("DELETE FROM passages WHERE id >= ? AND id < ?", among)
+        self.db.execute("DELETE FROM texts WHERE id = ?", (number,))
+        self.texts_removed += 1
+
+    def has_notes(self, number: int) -> bool:
+        return any(_has_notes(words) for words, in self.db.execute(
+            "SELECT text FROM passages_text WHERE id >= ? AND id < ?", (number * PER_TEXT, (number + 1) * PER_TEXT)))
+
+    def again(self, number: int, bundle: Callable[[str], list[dict]]) -> bool:
+        """Indexes a text anew, under a new number: a search that began before finds the old one gone, not other words in
+        its place. False when no bundle has the text now; the next update then takes it out."""
+        digest, = self.db.execute("SELECT hash FROM texts WHERE id = ?", (number,)).fetchone()
+        for notice, file in self.db.execute("SELECT notice_id, file FROM notice_files WHERE text_id = ?", (number,)).fetchall():
+            files = bundle(notice)
+            text = served_text(files[file].get("text")) if file < len(files) else ""
+            if _digest(text) == digest:
+                self.drop(number)
+                self.db.execute("UPDATE notice_files SET text_id = ? WHERE text_id = ?", (self.text_id(text), number))
+                return True
+        return False
 
     def put(self, notice_id: str, stamp: str | None, files: list[dict]) -> None:
         """Replaces a notice (stamp None: takes it out)."""
@@ -233,6 +304,25 @@ class _Writer:
         else:
             self.db.execute("INSERT OR REPLACE INTO notices VALUES (?, ?)", (notice_id, stamp))
         self.drop_unused(before - {row[5] for row in rows})
+
+    def updated(self) -> None:
+        self.db.execute("INSERT OR REPLACE INTO meta VALUES ('updated_at', ?)", (datetime.now(timezone.utc).isoformat(timespec="seconds"),))
+
+    def finish(self) -> None:
+        """Leaves one file, with nothing beside it."""
+        self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        self.db.execute("PRAGMA journal_mode = DELETE")
+
+
+def _check_room(bundles: Path, size: int) -> None:
+    if shutil.disk_usage(bundles.parent).free < MIN_FREE_BYTES + size:
+        raise OSError(f"less than {MIN_FREE_BYTES / 1e9:.0f} GB free; the index was not updated")
+
+
+def _serve(building: Path, live: Path) -> None:
+    with open(building, "rb") as file:
+        os.fsync(file.fileno())
+    os.replace(building, live)
 
 
 _KEY = re.compile(r"notices/([0-9a-f]{32})\.json\.gz")
@@ -318,9 +408,7 @@ def update(bundles: Path, *, budget_s: float, stop: Callable[[], bool] = lambda:
             return f"in step: {len(served)} notices"
     if out_of_time():
         return "not updated: no time left in this run"
-    size = live.stat().st_size if serving else 0
-    if shutil.disk_usage(bundles.parent).free < MIN_FREE_BYTES + size:
-        raise OSError(f"less than {MIN_FREE_BYTES / 1e9:.0f} GB free; the index was not updated")
+    _check_room(bundles, live.stat().st_size if serving else 0)
     if serving:
         # One left by a run that was stopped is behind the served one, or no further.
         _discard(building)
@@ -354,19 +442,154 @@ def update(bundles: Path, *, budget_s: float, stop: Callable[[], bool] = lambda:
                     writer.db.execute("COMMIT")
                     writer.db.execute("BEGIN")
             left = len(changed) + len(gone) - done
-            writer.db.execute("INSERT OR REPLACE INTO meta VALUES ('updated_at', ?)", (datetime.now(timezone.utc).isoformat(timespec="seconds"),))
+            writer.updated()
             writer.db.execute("COMMIT")
         # Whole but for bundles that cannot be read. An update is served as far as it came: each notice in it is whole.
         ready = serving or left == failed
         if ready:
-            writer.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            writer.db.execute("PRAGMA journal_mode = DELETE")
+            writer.finish()
     finally:
         writer.db.close()
     if ready:
-        with open(building, "rb") as file:
-            os.fsync(file.fileno())
-        os.replace(building, live)
+        _serve(building, live)
         checked.touch()
     return (f"{'updated' if serving else 'built' if ready else 'building'}: {done} notices ({writer.texts_added} texts in, {writer.texts_removed} out), "
             f"{failed} failed, {left} left of {len(served)}, {(live if ready else building).stat().st_size / 1e6:.0f} MB, {time.monotonic() - began:.0f} s")
+
+
+# ---------- texts indexed with the reader's notes ----------
+
+# Until the end of 2026 the reader's notes were indexed as if the files said them. An update does not index a text again that
+# has not changed, so these are done once by hand.
+REINDEX_BUDGET_SECONDS = 900  # then what is done is served
+REINDEX_PIECE = 20            # texts done between two pauses
+REINDEX_PAUSE_SECONDS = 0.25
+SMALL_CORES = range(12, 20)   # AllowedCPUs in sam-attachments-sync.service
+LOADS = ("*-sync.service", "*-sync@*.service", "sam-notices-copy.service", "sam-copy-match.service", "sam-history-recovery.service",
+         "grants-gov-attachments-*.service", "usaspending-copy-*.service", "usaspending-ref-*.service")
+
+
+def notes_left(path: Path) -> list[int]:
+    """The texts still to be looked at, in order."""
+    with contextlib.closing(connect(path)) as db:
+        meta = dict(db.execute("SELECT key, value FROM meta"))
+        return [number for number, in db.execute("SELECT id FROM texts WHERE id > ? AND id < ? ORDER BY id",
+                                                 (int(meta.get("notes_seen", 0)), int(meta.get("notes_until", 1 << 47))))]
+
+
+def reindex_notes(bundles: Path, *, budget_s: float, stop: Callable[[], bool] = lambda: False) -> tuple[str, int]:
+    """Indexes again, without the reader's notes, the texts that were indexed with them; every other text is only looked at.
+    As in update, the served index is replaced when the time is up or stop() says so, and the next call goes on from there.
+    Not while the job runs. Returns a line for the journal and how many texts are left to look at."""
+    began = time.monotonic()
+    live, building = bundles.with_name(f"{NAME}.sqlite"), bundles.with_name(f"{NAME}.building")
+    if not bundles.exists() or not _is_current(live):
+        raise OSError("there is no served index")
+    waiting = notes_left(live)
+    if not waiting:
+        return "no text is left to look at", 0
+    _check_room(bundles, live.stat().st_size)
+    _discard(building)
+    _copy(live, building)
+    writer = _Writer(building)
+    seen = again = gone = 0
+    try:
+        with contextlib.closing(sqlite3.connect(f"{bundles.resolve().as_uri()}?mode=ro", uri=True, timeout=30, isolation_level=None)) as source:
+            @functools.lru_cache(maxsize=4)  # a notice's texts come one after another
+            def bundle(notice: str) -> list[dict]:
+                try:
+                    return _bundle(source, f"notices/{notice}.json.gz")
+                except (OSError, EOFError, ValueError, zlib.error):  # one that cannot be read
+                    return []
+
+            while seen < len(waiting) and time.monotonic() - began < budget_s and not stop():
+                writer.db.execute("BEGIN")
+                piece = waiting[seen:seen + REINDEX_PIECE]
+                busy = False
+                for number in piece:
+                    if writer.has_notes(number):
+                        busy = True
+                        if writer.again(number, bundle):
+                            again += 1
+                        else:
+                            gone += 1
+                writer.db.execute("INSERT OR REPLACE INTO meta VALUES ('notes_seen', ?)", (str(piece[-1]),))
+                writer.db.execute("COMMIT")
+                seen += len(piece)
+                if busy:
+                    time.sleep(REINDEX_PAUSE_SECONDS)
+        writer.updated()
+        writer.finish()
+    finally:
+        writer.db.close()
+    _serve(building, live)
+    left = len(waiting) - seen
+    return (f"{seen} texts looked at, {again} indexed again without the reader's notes, {gone} left for the next update, "
+            f"{left} left to look at, {time.monotonic() - began:.0f} s"), left
+
+
+def _loads_running() -> list[str]:
+    listed = subprocess.run(["systemctl", "list-units", "--no-legend", "--plain", "--no-pager", "--state=active,activating,deactivating,reloading", *LOADS],
+                            capture_output=True, text=True, timeout=20, check=True)
+    return [line.split()[0] for line in listed.stdout.splitlines() if line.strip()]
+
+
+def _reindex_by_hand(bundles: Path, lock_path: Path) -> int:
+    """All of it, in rounds of REINDEX_BUDGET_SECONDS. Refuses to begin while a load runs; one that begins meanwhile is waited for."""
+    if hasattr(os, "sched_setaffinity"):
+        os.sched_setaffinity(0, SMALL_CORES)
+    os.nice(10)
+    stopped: list[int] = []
+    for name in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(name, lambda number, _frame: stopped.append(number))
+    looked = 0.0
+    running = _loads_running()
+    if running:
+        print(f"not started: {', '.join(running)} running", flush=True)
+        return 3
+
+    def stop() -> bool:
+        nonlocal looked, running
+        if time.monotonic() - looked > 5:
+            looked, running = time.monotonic(), _loads_running()
+        return bool(stopped or running)
+
+    while True:
+        with open(lock_path, "a") as lock:  # the job's own (LOCK_PATH in sam-attachments/sync.py): a run that finds it held does nothing
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print("not started: the attachments job is running", flush=True)
+                return 3
+            line, left = reindex_notes(bundles, budget_s=REINDEX_BUDGET_SECONDS, stop=stop)
+        print(line, flush=True)
+        if stopped or not left:
+            return 0 if not left else 3
+        while stop() and not stopped:
+            time.sleep(5)
+        if stopped:
+            return 3
+
+
+def main(args: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="The search index over SAM.gov attachments: texts indexed with the reader's own notes.")
+    what = parser.add_mutually_exclusive_group(required=True)
+    what.add_argument("--check", action="store_true", help="say how many texts are still to be looked at; writes nothing. Exit 0: none, 3: some")
+    what.add_argument("--reindex-notes", action="store_true", help="index those with notes again. Can be stopped and started again. Exit 0: all done, 3: not started or not finished")
+    parser.add_argument("bundles", type=Path, help="the served bundles, with the index beside them (SERVING_DB in sam-attachments/sync.py)")
+    parser.add_argument("lock", type=Path, nargs="?", help="the attachments job's sync.lock; --reindex-notes needs it")
+    asked = parser.parse_args(args)
+    live = asked.bundles.with_name(f"{NAME}.sqlite")
+    if not asked.bundles.is_file() or not live.is_file():
+        parser.error(f"no served index beside {asked.bundles}")
+    if asked.check:
+        left = len(notes_left(live))
+        print(f"{left} texts left to look at")
+        return 3 if left else 0
+    if asked.lock is None or not asked.lock.is_file():
+        parser.error("--reindex-notes needs the job's sync.lock")
+    return _reindex_by_hand(asked.bundles, asked.lock)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

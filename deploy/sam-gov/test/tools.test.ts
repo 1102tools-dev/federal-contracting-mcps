@@ -37,7 +37,7 @@ function notice(n: number, fields: Record<string, unknown> = {}) {
   return {
     notice_id: id(n), title: `Notice ${n}`, solicitation_number: `SOL-${n}`, department: "DEPT OF DEFENSE",
     sub_tier: "DEPT OF THE ARMY", office: "W6QK ACC-APG", posted_at: "2026-09-01 10:00:00", posted_date: "2026-09-01",
-    notice_type: "Solicitation", archive_date: "2026-12-31", set_aside_code: null, set_aside: null,
+    notice_type: "Solicitation", archive_date: "2099-12-31", set_aside_code: null, set_aside: null,
     response_deadline: "2026-10-15T14:00:00-04:00", response_deadline_utc: "2026-10-15T18:00:00Z",
     naics_code: "541512", psc_code: "D302", pop_state: null, office_state: "MD", description: "Routine services.", row_hash: `h${n}`,
     ...fields,
