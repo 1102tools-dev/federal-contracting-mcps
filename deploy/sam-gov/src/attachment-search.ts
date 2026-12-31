@@ -1,9 +1,9 @@
 // Searches of attachment text, in the index the origin server keeps (deploy/origin/sam_attachments_index.py).
-// For search_attachments in tools.ts: insideNotice looks in one notice's attachments and acrossNotices in those of every notice
-// that passes the filters.
+// For search_attachments in tools.ts: insideNotice looks in one notice's attachments, insideShared in those of the notices that
+// share a solicitation number, and acrossNotices in those of every notice that passes the filters.
 // The index has no copy on Cloudflare: while the origin server cannot answer, a search answers {state: "unavailable"}.
 import {boxHealth, noticesOriginEnabled} from "./box-first.ts";
-import {ToolError, type Database} from "./public-types.ts";
+import {ToolError, type Database, type Statement} from "./public-types.ts";
 import {createRemoteHistoryDb, HistoryOriginError, originUnreachable} from "./remote-sqlite.ts";
 
 type Row = Record<string, any>;
@@ -145,7 +145,7 @@ function around(text: string, from: number, to: number): [number, number] {
   return [start, end];
 }
 
-// ---------- inside one notice ----------
+// ---------- inside one notice, or those that share a solicitation number ----------
 
 export interface InsidePassage {
   /** null for a file without page numbers, and for what comes before the first page. */
@@ -199,78 +199,161 @@ interface Passage {
 /** Words and phrases looked for in one call inside one notice: each is a search of its own. */
 export const MAX_INSIDE_WORDS = 10;
 
+interface InsideAsked {
+  terms: Terms;
+  /** The most passages of one file, and of the whole answer. */
+  perFile?: number;
+  most?: number;
+}
+
 /** Every passage with any of the words in one notice's attachments. At most MAX_INSIDE_WORDS words.
  * A minus leaves out passages that show the word, not whole files. */
-export async function insideNotice(db: Database | undefined, asked: {noticeId: string; terms: Terms; perFile?: number; most?: number}): Promise<({state: "ok"} & Inside) | Unavailable> {
-  const {terms, perFile = 20, most = 60} = asked;
+export async function insideNotice(db: Database | undefined, asked: InsideAsked & {noticeId: string}): Promise<({state: "ok"} & Inside) | Unavailable> {
   const notice = asked.noticeId.toLowerCase();
-  if (terms.words.length > MAX_INSIDE_WORDS) throw new RangeError(`insideNotice takes at most ${MAX_INSIDE_WORDS} words`);
+  return attempt(db, async db => (await lookInside(db, asked, {sql: "?", params: [notice]}, () => [notice])).of(notice));
+}
+
+export interface InsideShared {
+  index_updated_at: string | null;
+  /** How many notices have the solicitation number, in the index or not. Earlier versions count only when asked for. */
+  sharing: number;
+  /** Earlier versions left out that have text in the index. */
+  earlier_with_text: number;
+  /** The newest of them all. */
+  newest: string | null;
+  /** Those in the index, newest first, or only the newest of all when none is. `row` has the columns asked for, with archived. */
+  notices: {row: Row; inside: Inside}[];
+}
+
+/** The same in the attachments of every notice that has a solicitation number, in one search of the index. `forms`: the
+ * number's spellings. `columns` are read from `o`, a notice, posted_at among them. With `archivedSince`, also archived notices
+ * posted since then: the index has none from before its window. Earlier versions of a notice are left out unless `earlier`. */
+export async function insideShared(db: Database | undefined, asked: InsideAsked & {forms: string[]; columns: string; archivedSince?: string; earlier?: boolean}): Promise<({state: "ok"} & InsideShared) | Unavailable> {
+  const {forms, columns, archivedSince, earlier} = asked;
+  const number = `o.solicitation_number COLLATE NOCASE IN (${forms.map(() => "?").join(", ")})`;
+  // The + keeps SQLite to the index on the number. The archive's has is_latest and posted_at too.
+  const current = `${number}${earlier ? "" : " AND +o.is_latest = 1"}`;
+  const old = `${number} AND o.is_latest ${earlier ? "IN (0, 1)" : "= 1"}`;
+  const lists = [
+    {from: `opportunities o WHERE ${current}`, params: forms, columns: `${columns}, NULL AS archived_on, 0 AS archived`},
+    // On the day a notice is archived both tables can have it.
+    ...(archivedSince ? [{from: `archived_opportunities o WHERE ${old} AND o.posted_at >= ? AND NOT EXISTS (SELECT 1 FROM opportunities a WHERE a.notice_id = o.notice_id)`,
+      params: [...forms, archivedSince], columns: `${columns}, o.archived_on, 1 AS archived`}] : []),
+  ];
+  const scope = {sql: lists.map(({from}) => `SELECT o.notice_id FROM ${from}`).join(" UNION ALL "), params: lists.flatMap(({params}) => params)};
+  const sharing = [`(SELECT count(*) FROM opportunities o WHERE ${current})`, ...(archivedSince ? [`(SELECT count(*) FROM archived_opportunities o WHERE ${old})`,
+    `-(SELECT count(*) FROM opportunities o WHERE ${current} AND EXISTS (SELECT 1 FROM archived_opportunities a WHERE a.notice_id = o.notice_id${earlier ? "" : " AND +a.is_latest = 1"}))`] : [])];
+  const hasText = "EXISTS (SELECT 1 FROM notice_files f WHERE f.notice_id = o.notice_id AND f.text_id IS NOT NULL)";
+  const left = earlier ? [] : [`(SELECT count(*) FROM opportunities o WHERE ${number} AND +o.is_latest = 0 AND ${hasText})`,
+    ...(archivedSince ? [`(SELECT count(*) FROM archived_opportunities o WHERE ${number} AND o.is_latest = 0 AND o.posted_at >= ? AND ${hasText} AND NOT EXISTS (SELECT 1 FROM opportunities a WHERE a.notice_id = o.notice_id))`] : [])];
   return attempt(db, async db => {
-    const matches = [...terms.words.map(({match}) => match), ...(terms.without ? [terms.without.match] : [])];
-    const [meta, known, listed, ...found] = await db.batch!([
-      db.prepare(META).bind(),
-      db.prepare("SELECT notice_id FROM notices WHERE notice_id = ?").bind(notice),
-      db.prepare("SELECT file, filename, status, chars, text_id FROM notice_files WHERE notice_id = ? ORDER BY file").bind(notice),
-      ...matches.map(match => db.prepare(
-        `SELECT p.id, p.page, p.at, match_spans(highlight(passages_fts, 0, '${OPEN_MARK}', '${CLOSE_MARK}'), p.own) AS spans `
-        + "FROM passages_fts CROSS JOIN passages p ON p.id = passages_fts.rowid WHERE passages_fts MATCH ? "
-        + `AND passages_fts.rowid >> ${PER_TEXT_BITS} IN (SELECT text_id FROM notice_files WHERE notice_id = ?) ORDER BY passages_fts.rowid`).bind(match, notice)),
-    ]);
-    const index_updated_at = updatedAt(meta.results);
-    const files = new Map<number, Row>();
-    for (const row of listed.results) if (row.text_id !== null && !files.has(row.text_id)) files.set(row.text_id, row);
-
-    const spansOf = (row: Row): [number, number][] => {
-      const flat: number[] = JSON.parse(row.spans);
-      return Array.from({length: flat.length / 2}, (_, i) => [flat[2 * i], flat[2 * i + 1]]);
+    const about = db.prepare(`SELECT *, ${sharing.join(" + ")} AS sharing, ${left.join(" + ") || 0} AS earlier_with_text FROM (${lists.map(({from, columns}) =>
+      `SELECT ${columns}, EXISTS (SELECT 1 FROM notices x WHERE x.notice_id = o.notice_id) AS held, row_number() OVER (ORDER BY o.posted_at DESC, o.notice_id) AS place FROM ${from}`).join(" UNION ALL ")}) WHERE held OR place = 1`)
+      .bind(...sharing.flatMap(() => forms), ...(earlier ? [] : scope.params), ...scope.params);
+    let rows: Row[] = [];
+    const looked = await lookInside(db, asked, scope, ([all]) => {
+      rows = [...all.results].sort((a, b) => String(b.posted_at ?? "").localeCompare(String(a.posted_at ?? "")) || a.notice_id.localeCompare(b.notice_id));
+      return rows.map(({notice_id}) => notice_id);
+    }, [about]);
+    const held = rows.filter(row => row.held);
+    return {
+      index_updated_at: looked.updated, sharing: rows[0]?.sharing ?? 0, earlier_with_text: rows[0]?.earlier_with_text ?? 0, newest: rows[0]?.notice_id ?? null,
+      notices: (held.length ? held : rows.slice(0, 1)).map(({held: _, place: __, sharing: ___, earlier_with_text: ____, ...row}) => ({row, inside: looked.of(row.notice_id)})),
     };
-    const parts = new Map<number, {row: Row; spans: {from: number; to: number; word: string}[]}>();
-    const counts = new Map<number, Map<string, number>>();
-    const textOf = (id: number) => Math.floor(id / 2 ** PER_TEXT_BITS);
-    terms.words.forEach(({word}, i) => {
-      for (const row of found[i].results) {
-        const spans = spansOf(row);
-        const text = textOf(row.id);
-        if (!counts.has(text)) counts.set(text, new Map());
-        counts.get(text)!.set(word, (counts.get(text)!.get(word) ?? 0) + spans.length);
-        if (!parts.has(row.id)) parts.set(row.id, {row, spans: []});
-        for (const [from, to] of spans) parts.get(row.id)!.spans.push({from, to, word});
-      }
-    });
-    const unwanted = new Map((terms.without ? found[terms.words.length].results : []).map((row): [number, [number, number][]] => [row.id, spansOf(row)]));
+  });
+}
 
-    const passages = new Map<number, Passage[]>();
-    const leftOut = new Map<number, number>();
-    for (const [id, {row, spans}] of [...parts].sort(([a], [b]) => a - b)) {
-      const text = textOf(id);
-      const own: Passage[] = [];
-      // Matches close together are one passage.
-      for (const {from, to, word} of spans.sort((a, b) => a.from - b.from || a.to - b.to)) {
-        const last = own.at(-1);
-        if (last && to - last.from <= PASSAGE_CHARS) {
-          last.to = Math.max(last.to, to);
-          last.words.add(word);
-        } else own.push({id, page: row.page, at: row.at, from, to, words: new Set([word])});
-      }
-      const out = unwanted.get(id) ?? [];
-      const kept = own.filter(({from, to}) => !out.some(([start, end]) => start >= from - BEFORE && end <= to + AFTER));
-      if (!passages.has(text)) passages.set(text, []);
-      passages.get(text)!.push(...kept);
-      leftOut.set(text, (leftOut.get(text) ?? 0) + own.length - kept.length);
-    }
-    const chosen = choose([...files.keys()].flatMap(text => (passages.get(text)?.length ? [passages.get(text)!] : [])), perFile, most);
+/** Looks in the attachments of the notices `scope` selects. `order` gives those to show, first to last, from the answers to `more`. */
+async function lookInside(db: Database, {terms, perFile = 20, most = 60}: InsideAsked, scope: {sql: string; params: unknown[]}, order: (more: {results: Row[]}[]) => string[], more: Statement[] = []): Promise<{updated: string | null; of: (notice: string) => Inside}> {
+  if (terms.words.length > MAX_INSIDE_WORDS) throw new RangeError(`at most ${MAX_INSIDE_WORDS} words can be looked for inside notices`);
+  const matches = [...terms.words.map(({match}) => match), ...(terms.without ? [terms.without.match] : [])];
+  const answers = await db.batch!([
+    db.prepare(META).bind(),
+    db.prepare(`SELECT notice_id FROM notices WHERE notice_id IN (${scope.sql})`).bind(...scope.params),
+    db.prepare(`SELECT notice_id, file, filename, status, chars, text_id FROM notice_files WHERE notice_id IN (${scope.sql}) ORDER BY notice_id, file`).bind(...scope.params),
+    ...matches.map(match => db.prepare(
+      `SELECT p.id, p.page, p.at, match_spans(highlight(passages_fts, 0, '${OPEN_MARK}', '${CLOSE_MARK}'), p.own) AS spans `
+      + "FROM passages_fts CROSS JOIN passages p ON p.id = passages_fts.rowid WHERE passages_fts MATCH ? "
+      + `AND passages_fts.rowid >> ${PER_TEXT_BITS} IN (SELECT text_id FROM notice_files WHERE notice_id IN (${scope.sql})) ORDER BY passages_fts.rowid`).bind(match, ...scope.params)),
+    ...more,
+  ]);
+  const [meta, known, listed] = answers;
+  const found = answers.slice(3, 3 + matches.length);
+  const updated = updatedAt(meta.results);
+  const notices = order(answers.slice(3 + matches.length));
+  /** Each notice's texts, by the first file that has it. */
+  const filesOf = new Map(notices.map((notice): [string, Map<number, Row>] => [notice, new Map()]));
+  for (const row of listed.results) {
+    const files = filesOf.get(row.notice_id);
+    if (row.text_id !== null && files && !files.has(row.text_id)) files.set(row.text_id, row);
+  }
 
-    const ids = [...new Set([...chosen].map(({id}) => id))];
-    const texts = new Map<number, string>();
-    if (ids.length) {
-      const {results} = await db.prepare("SELECT id, unpack(packed) AS text FROM passages WHERE id IN (SELECT value FROM json_each(?))").bind(JSON.stringify(ids)).all<Row>();
-      for (const {id, text} of results) texts.set(id, text);
-      if (texts.size < ids.length) throw new Changed();
+  const spansOf = (row: Row): [number, number][] => {
+    const flat: number[] = JSON.parse(row.spans);
+    return Array.from({length: flat.length / 2}, (_, i) => [flat[2 * i], flat[2 * i + 1]]);
+  };
+  const parts = new Map<number, {row: Row; spans: {from: number; to: number; word: string}[]}>();
+  const counts = new Map<number, Map<string, number>>();
+  const textOf = (id: number) => Math.floor(id / 2 ** PER_TEXT_BITS);
+  terms.words.forEach(({word}, i) => {
+    for (const row of found[i].results) {
+      const spans = spansOf(row);
+      const text = textOf(row.id);
+      if (!counts.has(text)) counts.set(text, new Map());
+      counts.get(text)!.set(word, (counts.get(text)!.get(word) ?? 0) + spans.length);
+      if (!parts.has(row.id)) parts.set(row.id, {row, spans: []});
+      for (const [from, to] of spans) parts.get(row.id)!.spans.push({from, to, word});
     }
-    const words = terms.words.map(({word}) => word);
+  });
+  const unwanted = new Map((terms.without ? found[terms.words.length].results : []).map((row): [number, [number, number][]] => [row.id, spansOf(row)]));
+
+  const passages = new Map<number, Passage[]>();
+  const leftOut = new Map<number, number>();
+  for (const [id, {row, spans}] of [...parts].sort(([a], [b]) => a - b)) {
+    const text = textOf(id);
+    const own: Passage[] = [];
+    // Matches close together are one passage.
+    for (const {from, to, word} of spans.sort((a, b) => a.from - b.from || a.to - b.to)) {
+      const last = own.at(-1);
+      if (last && to - last.from <= PASSAGE_CHARS) {
+        last.to = Math.max(last.to, to);
+        last.words.add(word);
+      } else own.push({id, page: row.page, at: row.at, from, to, words: new Set([word])});
+    }
+    const out = unwanted.get(id) ?? [];
+    const kept = own.filter(({from, to}) => !out.some(([start, end]) => start >= from - BEFORE && end <= to + AFTER));
+    if (!passages.has(text)) passages.set(text, []);
+    passages.get(text)!.push(...kept);
+    leftOut.set(text, (leftOut.get(text) ?? 0) + own.length - kept.length);
+  }
+  // A text that several notices have is shown for each, by passages of its own.
+  const own = new Map<Row, Passage[]>();
+  const [firsts, copies] = [[], []] as Passage[][][];
+  const seen = new Set<number>();
+  for (const files of filesOf.values()) {
+    for (const [text, row] of files) {
+      const its = (passages.get(text) ?? []).map(passage => ({...passage}));
+      own.set(row, its);
+      if (its.length) (seen.has(text) ? copies : firsts).push(its);
+      seen.add(text);
+    }
+  }
+  const chosen = choose(firsts, copies, perFile, most);
+
+  const ids = [...new Set([...chosen].map(({id}) => id))];
+  const texts = new Map<number, string>();
+  if (ids.length) {
+    const {results} = await db.prepare("SELECT id, unpack(packed) AS text FROM passages WHERE id IN (SELECT value FROM json_each(?))").bind(JSON.stringify(ids)).all<Row>();
+    for (const {id, text} of results) texts.set(id, text);
+    if (texts.size < ids.length) throw new Changed();
+  }
+  const words = terms.words.map(({word}) => word);
+  const held = new Set(known.results.map(({notice_id}) => notice_id));
+  return {updated, of: notice => {
+    const files = filesOf.get(notice)!;
     const shown: InsideFile[] = [];
     for (const [text, row] of files) {
-      const all = passages.get(text) ?? [];
+      const all = own.get(row)!;
       if (!all.length) continue;
       shown.push({
         attachment_index: row.file, filename: row.filename, status: row.status, chars: row.chars,
@@ -283,18 +366,19 @@ export async function insideNotice(db: Database | undefined, asked: {noticeId: s
         }),
       });
     }
-    const total = shown.reduce((sum, file) => sum + file.passages_found, 0);
     return {
-      index_updated_at, indexed: known.results.length > 0, files: shown, passages_total: total, passages_shown: chosen.size,
-      passages_left_out: [...leftOut.values()].reduce((sum, n) => sum + n, 0), files_searched: files.size,
-      without_text: listed.results.filter(({text_id}) => text_id === null).map(({file, filename, status}) => ({attachment_index: file, filename, status})),
-      words_not_found: words.filter(word => ![...counts.values()].some(count => count.get(word))),
+      index_updated_at: updated, indexed: held.has(notice), files: shown,
+      passages_total: shown.reduce((sum, file) => sum + file.passages_found, 0), passages_shown: shown.reduce((sum, file) => sum + file.passages.length, 0),
+      passages_left_out: [...files.keys()].reduce((sum, text) => sum + (leftOut.get(text) ?? 0), 0), files_searched: files.size,
+      without_text: listed.results.filter(({notice_id, text_id}) => notice_id === notice && text_id === null).map(({file, filename, status}) => ({attachment_index: file, filename, status})),
+      words_not_found: words.filter(word => ![...files.keys()].some(text => counts.get(text)?.get(word))),
     };
-  });
+  }};
 }
 
-/** Which passages to show: one of each file, then one for each word a file has, then those with the most of the words. */
-function choose(files: Passage[][], perFile: number, most: number): Set<Passage> {
+/** Which passages to show: one of each file, then one for each word a file has, then those with the most of the words. A file
+ * that another notice before it has too (`copies`) gets its one, and more only where there is room after the others. */
+function choose(firsts: Passage[][], copies: Passage[][], perFile: number, most: number): Set<Passage> {
   const chosen = new Set<Passage>();
   const count = new Map<Passage[], number>();
   const take = (file: Passage[], passage: Passage) => {
@@ -303,16 +387,19 @@ function choose(files: Passage[][], perFile: number, most: number): Set<Passage>
     chosen.add(passage);
     count.set(file, n + 1);
   };
-  const best = files.map(file => ({file, passages: [...file].sort((a, b) => b.words.size - a.words.size || a.id - b.id || a.from - b.from)}));
-  for (const {file, passages} of best) take(file, passages[0]);
-  for (const {file, passages} of best) {
-    const missing = new Set(passages.flatMap(({words}) => [...words]));
-    for (const passage of passages) if (chosen.has(passage)) for (const word of passage.words) missing.delete(word);
-    for (const word of missing) take(file, passages.find(({words}) => words.has(word))!);
+  const ranked = (files: Passage[][]) => files.map(file => ({file, passages: [...file].sort((a, b) => b.words.size - a.words.size || a.id - b.id || a.from - b.from)}));
+  const groups = [ranked(firsts), ranked(copies)];
+  for (const {file, passages} of groups.flat()) take(file, passages[0]);
+  for (const best of groups) {
+    for (const {file, passages} of best) {
+      const missing = new Set(passages.flatMap(({words}) => [...words]));
+      for (const passage of passages) if (chosen.has(passage)) for (const word of passage.words) missing.delete(word);
+      for (const word of missing) take(file, passages.find(({words}) => words.has(word))!);
+    }
+    const rest = best.flatMap(({file, passages}, place) => passages.map(passage => ({file, passage, place})));
+    rest.sort((a, b) => b.passage.words.size - a.passage.words.size || a.place - b.place);
+    for (const {file, passage} of rest) take(file, passage);
   }
-  const rest = best.flatMap(({file, passages}, place) => passages.map(passage => ({file, passage, place})));
-  rest.sort((a, b) => b.passage.words.size - a.passage.words.size || a.place - b.place);
-  for (const {file, passage} of rest) take(file, passage);
   return chosen;
 }
 

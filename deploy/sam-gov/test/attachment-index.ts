@@ -25,8 +25,9 @@ function wording(marked: string): string {
   return (/\[\s*\]\s*(?:\(\d+\)\s*)?(?:\S+\s+){0,4}$/.test(before) ? "x" : " ") + runs.map(run => createHash("sha256").update(run.join(" ")).digest("hex").slice(0, 12)).join("");
 }
 
-/** The origin server's connection (_index_connection in deploy/origin/sam-history/server.py). Titles are "x" but for these. */
-export function origin(titles: Record<string, string> = {}): Database & {asked: string[]; sqlite: DatabaseSync} {
+/** The origin server's connection (_index_connection in deploy/origin/sam-history/server.py). Titles are "x" but for these, and so is
+ * the rest of a notice but for what `more` says of it. */
+export function origin(titles: Record<string, string> = {}, more: Record<string, Record<string, string | number>> = {}): Database & {asked: string[]; sqlite: DatabaseSync} {
   const sqlite = new DatabaseSync(":memory:");
   const [open, close] = MARKS;
   sqlite.exec("PRAGMA trusted_schema = ON");
@@ -50,7 +51,7 @@ export function origin(titles: Record<string, string> = {}): Database & {asked: 
       sqlite.exec(readFileSync(at(file), "utf8").match(new RegExp(`CREATE ${kind}[\\s\\S]*?\\n\\);`))![0].replace("EXISTS ", `EXISTS ${name}.`));
   }
   const add = (table: string, id: string, naics: string, posted: string) => {
-    const row: Record<string, string | number> = {notice_id: id, is_latest: 1, naics_code: naics, posted_date: posted, title: titles[id] ?? "x"};
+    const row: Record<string, string | number> = {notice_id: id, is_latest: 1, naics_code: naics, posted_date: posted, title: titles[id] ?? "x", ...more[id]};
     const names = sqlite.prepare(`SELECT name, "notnull" AS needed FROM pragma_table_info('${table}')`).all().filter(({name, needed}) => needed || String(name) in row).map(({name}) => String(name));
     sqlite.prepare(`INSERT INTO ${table} (${names}) VALUES (${names.map(() => "?")})`).run(...names.map(name => row[name] ?? "x"));
   };
@@ -62,6 +63,7 @@ export function origin(titles: Record<string, string> = {}): Database & {asked: 
   add("opportunities", E, "541512", "2026-12-10");
   add("opportunities", SCANNED, "238220", "2026-12-05");
   for (const [i, id] of [N1, N2, N3, N4, N5, N6, N7, N8].entries()) add("opportunities", id, `11${i + 1}000`, `2026-12-${20 - i}`);
+  for (const id of Object.keys(more)) if (![A, B, C, D, E, N1, N2, N3, N4, N5, N6, N7, N8].includes(id)) add("opportunities", id, "541512", "2026-12-01");  // not in the index
   for (const table of ["opportunities", "archived_opportunities"]) sqlite.exec(`INSERT INTO ${table}_fts (${table}_fts) VALUES ('rebuild')`);
   const asked: string[] = [];
   const statement = (sql: string, values: any[]) => ({all: async () => {asked.push(sql); return {results: sqlite.prepare(sql).all(...values)};}});
