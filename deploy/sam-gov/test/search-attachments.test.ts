@@ -1,16 +1,16 @@
-// The search_attachments tool: one notice's attachments, over the same small index as attachment-search.test.ts.
+// The search_attachments tool, in one notice's attachments and across notices, over the same small index as attachment-search.test.ts.
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {DatabaseSync} from "node:sqlite";
 import {beforeEach, test} from "node:test";
 import {gzipSync} from "node:zlib";
-import {ATTACHMENT_SEARCH_UNAVAILABLE, attachmentTerms} from "../src/attachment-search.ts";
+import {ATTACHMENT_SEARCH_TOO_LONG, ATTACHMENT_SEARCH_UNAVAILABLE, attachmentTerms} from "../src/attachment-search.ts";
 import {attachmentPassageContext, clearAttachmentBundleCache} from "../src/attachments.ts";
 import {boxHealth} from "../src/box-first.ts";
 import {handleMessage} from "../src/index.ts";
 import {HistoryOriginError} from "../src/remote-sqlite.ts";
 import {HANDLERS, searchAttachments} from "../src/tools.ts";
-import {A, B, bundles, C, D, E, origin} from "./attachment-index.ts";
+import {A, B, bundles, C, D, E, N1, N2, N3, N4, N5, N6, N7, N8, origin} from "./attachment-index.ts";
 
 const NOW = new Date("2026-12-30T12:00:00Z");
 const [BARE, OLD] = ["ab".repeat(16), "cd".repeat(16)];
@@ -32,9 +32,22 @@ function notices() {
   add(E, "SOL-E", "2026-12-10");
   add(BARE, "SOL-BARE", "2026-12-29");
   add(OLD, "SOL-OLD", "2026-05-01");
+  for (const [i, id] of [N1, N2, N3, N4, N5, N6, N7, N8].entries()) add(id, `SOL-${i + 1}`, `2026-12-${20 - i}`);
   for (const [key, value] of Object.entries({file_date: "2026-12-30", loaded_at: "2026-12-30T10:20:00Z"})) sqlite.prepare("INSERT INTO load_status (key, value) VALUES (?, ?)").run(key, JSON.stringify(value));
+  return asked(sqlite);
+}
+function asked(sqlite: DatabaseSync) {
   const prepare = (sql: string) => ({bind: (...values: any[]) => ({all: async () => ({results: sqlite.prepare(sql).all(...values) as any[]})})});
   return {prepare, batch: async (all: any[]) => Promise.all(all.map(one => one.all()))} as any;
+}
+/** The archive, with one notice whose attachments are in the index. */
+function archive() {
+  const sqlite = new DatabaseSync(":memory:");
+  sqlite.exec(readFileSync(new URL("../history-schema.sql", import.meta.url), "utf8"));
+  const row: Record<string, string | number> = {notice_id: D, title: "Notice D", solicitation_number: "SOL-D", department: "DEPT OF DEFENSE", posted_date: "2026-10-01", notice_type: "Solicitation", archived_on: "2026-11-15", is_latest: 1};
+  for (const {name, needed} of sqlite.prepare("SELECT name, \"notnull\" AS needed FROM pragma_table_info('archived_opportunities')").all() as any[]) if (needed && !(name in row)) row[name] = "x";
+  sqlite.prepare(`INSERT INTO archived_opportunities (${Object.keys(row)}) VALUES (${Object.keys(row).map(() => "?")})`).run(...Object.values(row));
+  return asked(sqlite);
 }
 const bucket = (held: Record<string, any> = bundles) => ({get: async (key: string) => {
   const found = held[key.replace(/^.*\//, "").replace(/\.json\.gz$/, "")];
@@ -95,14 +108,20 @@ test("words find their plural and singular, * every ending, and small words are 
 test("mistakes get a plain error", async () => {
   const cases: [object, RegExp][] = [
     [{notice_id: A}, /^keywords is required\.$/],
-    [{keywords: "insurance"}, /^Pass notice_id or solicitation_number\.$/],
     [{keywords: "-insurance", notice_id: A}, /^keywords only says what to leave out\./],
-    [{keywords: "a1 a2 a3 a4 a5 a6 a7 a8 a9 b1 b2", notice_id: A}, /^keywords has 11 words and phrases\. For one notice, use at most 10 in a call\.$/],
+    [{keywords: "a1 a2 a3 a4 a5 a6 a7 a8 a9 b1 b2", notice_id: A}, /^keywords has 11 words and phrases\. Use at most 10 in a call\.$/],
+    [{keywords: "a1 a2 a3 a4 a5 a6 a7 a8 a9 b1 b2"}, /^keywords has 11 words and phrases\. Use at most 10 in a call\.$/],
     [{keywords: "insurance", notice_id: "f".repeat(32)}, /^No notice with ID f{32} is in SAM\.gov's public daily file of 2026-12-30\./],
     [{keywords: "insurance", solicitation_number: "NOPE-1"}, /^No notice with solicitation number "NOPE-1" is in/],
     [{keywords: "insurance", notice_id: OLD}, /^The text of attachments covers active notices in a rolling 90-day window, and this one was posted on 2026-05-01\./],
     [{keywords: "insurance", notice_id: A, max_passages: 101}, /max_passages/],
-    [{keywords: "insurance", notice_id: A, limit: 5}, /^Unknown argument/],
+    [{keywords: "insurance", sort: "newest"}, /^Unknown argument: sort\./],
+    [{keywords: "insurance", notice_id: A, offset: 10}, /^offset must be 0 with notice_id: there is only one notice to list\./],
+    [{keywords: "insurance", solicitation_number: "SOL-B", agency: "Army", naics_codes: ["541"]}, /^Leave out naics_codes and agency with solicitation_number: only that notice's attachments are searched\.$/],
+    [{keywords: "insurance", max_passages: 5}, /^max_passages requires notice_id or solicitation_number\.$/],
+    [{keywords: "insurance", limit: 51}, /^limit must be a whole number from 1 to 50\.$/],
+    [{keywords: "insurance", naics_codes: ["x"]}, /naics_codes/],
+    [{keywords: "insurance", office_state: "ZZ"}, /^office_state "ZZ" is not a US state/],
   ];
   for (const [args, message] of cases) await assert.rejects(search(args), (error: Error) => message.test(error.message) || assert.fail(`${JSON.stringify(args)}: ${error.message}`));
 });
@@ -151,4 +170,115 @@ test("passages carry their sheet or slide and what the file, page or sheet says 
   const {notes, places} = attachmentPassageContext(bundle, 0, ["alpha", "beta", "gamma", "delta"].map(word => text.indexOf(word)));
   assert.ok(notes.includes(boxes));
   assert.deepEqual(places, [{notes: [image]}, {}, {sheet: "Rates 2027", notes: ["[This sheet is hidden in the file.]"]}, {slide: 4}]);
+});
+
+const shown = ({results}: any) => results.map(({notice_id}: any) => notice_id);
+const says = (found: any, start: string) => found.notes.some((note: string) => note.startsWith(start)) || assert.fail(`${start}: ${JSON.stringify(found.notes)}`);
+const across = (args: object, index: any = origin(), history: any = archive()): Promise<any> => searchAttachments(notices(), args as any, NOW, history, undefined, undefined, index);
+
+test("across notices: each result is a notice as search_opportunities gives it, with its attachments, page and place", async () => {
+  const found = await across({keywords: '"zero trust architecture"'});
+  assert.deepEqual([found.total_matches, found.returned, found.next_offset, found.order, found.apart_left_out, found.data_as_of], [1, 1, null, "best", 0, "2026-12-30"]);
+  assert.equal(typeof found.attachments_updated_at, "string");
+  const [notice] = found.results;
+  assert.deepEqual([notice.notice_id, notice.title, notice.solicitation_number, notice.naics_code, notice.link], [A, "Notice W9124M-27-Q-A007", "W9124M-27-Q-A007", "541512", `https://sam.gov/opp/${A}/view`]);
+  assert.deepEqual([notice.matching_attachments, notice.same_wording, "repeat" in notice, "words_on_different_pages" in notice], [1, 0, false, false]);
+  const [file] = notice.attachments;
+  assert.deepEqual([file.attachment_index, file.filename, file.pages_found], [0, "sow.pdf", 2]);
+  assert.ok([1, 3].includes(file.page) && Number.isInteger(file.match_offset) && /zero.trust/.test(file.snippet));
+  says(found, "Notices whose response deadline has passed");
+  says(found, "Only the text of attachments is searched here");
+});
+
+test("across notices: the filters, and what clients send for one left alone", async () => {
+  assert.deepEqual(shown(await across({keywords: "drone", naics_codes: ["112"]})), [N2]);
+  assert.deepEqual(shown(await across({keywords: "insurance", posted_from: "2026-12-15"})), [B, A]);
+  assert.deepEqual(shown(await across({keywords: "insurance", notice_id: "", solicitation_number: null, agency: "", naics_codes: [], max_passages: 20, limit: 10, offset: 0, include_archived: false})), [B, A, E]);
+  // A word finds only itself here; its plural too in one notice.
+  assert.equal((await across({keywords: "concern"})).total_matches, 0);
+  const small = await across({keywords: "the insurance"});
+  assert.equal(small.total_matches, 3);
+  says(small, 'Not required in keywords: "the".');
+  assert.equal((await search({keywords: "insurance", notice_id: B, limit: 10, offset: 0, agency: "", include_archived: true, include_past_deadlines: true})).total_matches, 1);
+});
+
+test("across notices: archived ones when asked for, marked as such", async () => {
+  const keywords = '"zero trust architecture"';
+  assert.deepEqual(shown(await across({keywords})), [A]);
+  const both = await across({keywords, include_archived: true});
+  assert.deepEqual(both.results.map(({notice_id, archived, archived_on}: any) => [notice_id, archived, archived_on]).sort(), [[A, undefined, undefined], [D, true, "2026-11-15"]]);
+  const without = await across({keywords, include_archived: true}, origin(), null);
+  assert.deepEqual(shown(without), [A]);
+  says(without, "Archived notice history is not configured");
+});
+
+test("across notices: pages of results, and what comes last", async () => {
+  const [first, last, past] = await Promise.all([0, 2, 9].map(offset => across({keywords: "insurance", limit: 1, offset})));
+  assert.deepEqual([shown(first), first.total_matches, first.next_offset, "repeat" in first.results[0]], [[B], 3, 1, false]);
+  says(first, "Showing 1 through 1 of 3; call again with offset=1 for more.");
+  says(first, "2 notices match only in the same words or files as ones listed before them, such as a standard clause or form; they come last, each marked repeat.");
+  assert.deepEqual([shown(last), last.next_offset, last.results[0].repeat], [[E], null, true]);
+  assert.deepEqual([past.results, past.total_matches, past.next_offset], [[], 3, null]);
+  says(past, "offset 9 is past the last of 3 matches.");
+});
+
+test("across notices: with nothing found, the answer says why", async () => {
+  says(await across({keywords: "hovercraft insurance"}), "Nothing matched: every word in keywords is required, all in one attachment.");
+  const filtered = await across({keywords: "insurance", naics_codes: ["111"]});
+  assert.deepEqual([filtered.total_matches, filtered.results], [0, []]);
+  says(filtered, "The keywords match attachments, but the other filters, or what is left out by default, leave out every notice that has them. Change or remove a filter, or set include_past_deadlines, include_archived or include_earlier_versions to true, rather than change the keywords.");
+  says(await across({keywords: "insurance", naics_codes: ["111"], include_archived: true, include_earlier_versions: true}), "The keywords match attachments, but the other filters leave out every notice that has them. Change or remove a filter rather than the keywords.");
+  says(await across({keywords: "insurance", posted_to: "2026-09-01"}), "Attachments are read for notices in a rolling 90-day window, so notices posted before 2026-10-01 are not in these results.");
+  assert.ok(!(await across({keywords: "insurance", posted_from: "2026-12-01"})).notes.some((note: string) => note.includes("90-day")));
+  const apart = await across({keywords: "quantum submarine"});
+  assert.deepEqual([apart.total_matches, apart.apart_left_out], [0, 1]);
+  says(apart, "1 notice has every word in one attachment but never on the same page or part of it, so it is neither listed nor counted.");
+  assert.ok(!apart.notes.some((note: string) => note.startsWith("Nothing matched")));
+  const titled = await across({keywords: "quantum submarine"}, origin({[C]: "Submarines"}));
+  assert.deepEqual([shown(titled), titled.results[0].words_on_different_pages, "same_wording" in titled.results[0]], [[C], true, false]);
+});
+
+test("across notices: a search that takes too long says what to do, and one that cannot be made says so; neither gives a count", async () => {
+  const off = {prepare: down.prepare, batch: async () => {throw new HistoryOriginError("history_origin", "refused");}};
+  for (const [index, note] of [[down, ATTACHMENT_SEARCH_TOO_LONG], [off, ATTACHMENT_SEARCH_UNAVAILABLE], [null, ATTACHMENT_SEARCH_UNAVAILABLE]]) {
+    boxHealth.downUntil = 0;
+    const found = await across({keywords: "insurance", include_archived: true}, index);
+    assert.deepEqual([found.total_matches, found.returned, found.searched, found.incomplete, found.results, found.data_as_of], [null, 0, false, true, [], "2026-12-30"]);
+    says(found, note);
+  }
+});
+
+test("across notices: a notice gone from the daily file since is not listed", async () => {
+  const db = notices();
+  db.batch = async (all: any[]) => (await Promise.all(all.map(one => one.all()))).map(({results}: any) => ({results: results.filter(({notice_id}: any) => notice_id !== B)}));
+  const found: any = await searchAttachments(db, {keywords: "insurance"}, NOW, undefined, undefined, undefined, origin());
+  assert.deepEqual([shown(found), found.returned, found.total_matches], [[A, E], 2, 3]);
+});
+
+test("across notices, through the server: an answer is kept for a few minutes at most, by the clock its deadlines are read by, and a failed search not at all", async t => {
+  t.mock.timers.enable({apis: ["Date"], now: new Date("2026-12-30T12:01:00Z")});
+  const index = origin(), db = notices(), kept = new Map<string, string>();
+  let up = false;
+  const env: any = {
+    DB: db, ENTITY_DB: db, ATTACHMENTS_R2: bucket(), NOTICES_ORIGIN: "on", HISTORY_ORIGIN_URL: "https://origin.test", ORIGIN_SECRET: "s", RELEASE_SHA: "r1",
+    ANSWER_CACHE: {match: async (key: Request) => (kept.has(key.url) ? new Response(kept.get(key.url)) : undefined), put: async (key: Request, answer: Response) => {kept.set(key.url, await answer.text());}},
+    NOTICES_ORIGIN_FETCH: async (_: any, {headers, body}: any) => {
+      if (!body) return new Response(null, {status: 404});  // the files themselves
+      const from = headers["X-Database"] === "attachments-index" ? index : db;
+      if (from === index && !up) return Response.json({error: "Query timed out."}, {status: 504});
+      const {batch, sql, params} = JSON.parse(body);
+      return Response.json(batch ? {batch: await from.batch!(batch.map((one: any) => from.prepare(one.sql).bind(...one.params)))} : await from.prepare(sql).bind(...params).all());
+    },
+  };
+  const ask = async (args: object) => {
+    const trace: any = {};
+    const answer: any = await handleMessage({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "search_attachments", arguments: args}}, env, trace);
+    assert.notEqual(answer.result.isError, true, JSON.stringify(answer));
+    return [trace.cache, answer.result.structuredContent.total_matches];
+  };
+  assert.deepEqual([await ask({keywords: "insurance"}), kept.size], [["miss", null], 0]);
+  up = true;
+  assert.deepEqual([await ask({keywords: "insurance"}), await ask({keywords: "insurance"}), await ask({keywords: "insurance", limit: 1})], [["miss", 3], ["hit", 3], ["miss", 3]]);
+  t.mock.timers.tick(5 * 60_000);
+  assert.deepEqual(await ask({keywords: "insurance"}), ["miss", 3]);
 });

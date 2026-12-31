@@ -45,7 +45,7 @@ The server publishes no `instructions`. Every tool is `readOnlyHint: true`, `des
 |---|---|
 | search_opportunities | Active notices matching keywords and filters, soonest deadline first (or newest, or best keyword match), up to 100 per call with a total count and paging |
 | get_opportunity | One notice in full by notice ID or solicitation number, plus related notices under the same solicitation |
-| search_attachments (Search Notice Attachments) | Passages in one notice's attachments that have the words or phrases asked for, with the file and its page or sheet |
+| search_attachments (Search Notice Attachments) | Notices whose attachments have the words or phrases asked for, best match first, with the file, page and a snippet; or, for one notice, every passage that has any of them |
 | summarize_opportunities | Notice counts grouped by agency, sub-tier, office, NAICS, PSC, set-aside, notice type, state or posted month, with the same filters as search |
 | search_entities (Search Entities) | Public registrations by UEI or CAGE, or matching name, NAICS, state, business/SBA certification codes, and active status, with source file name/date and registration/public-display caveats |
 | search_exclusions (Search Exclusions) | Public exclusions by UEI, CAGE, or name, with source file name and date |

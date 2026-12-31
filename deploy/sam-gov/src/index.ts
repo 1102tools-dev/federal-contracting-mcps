@@ -462,11 +462,12 @@ export async function handleMessage(
       const exclusionSource = onOrigin.includes("exclusions") ? originDb! : entityDb;
       const toolDb = name === "search_entities" ? entitySource : name === "search_exclusions" ? exclusionSource : db;
       const toolOnOrigin = entityTool && onOrigin.length > 0;
-      const usesLiveDeadlines = name === "search_opportunities" || name === "summarize_opportunities";
+      const acrossAttachments = name === "search_attachments" && !argRecord.notice_id && !argRecord.solicitation_number;
+      const usesLiveDeadlines = name === "search_opportunities" || name === "summarize_opportunities" || acrossAttachments;
       const ttl = usesLiveDeadlines ? 300 : CACHE_SECONDS[name];
       const cache = ttl ? env.ANSWER_CACHE ?? (globalThis as {caches?: {default?: AnswerCache}}).caches?.default : undefined;
       const keyed = LOAD_KEYED[name];
-      const needsHistory = Boolean(historyDb) && (name === "get_opportunity" || name === "search_attachments" || wantsArchived(argRecord));
+      const needsHistory = Boolean(historyDb) && (name === "get_opportunity" || (name === "search_attachments" && !acrossAttachments) || wantsArchived(argRecord));
       const useEdgeMemCache = Boolean((globalThis as {caches?: {default?: AnswerCache}}).caches?.default) && !env.ANSWER_CACHE;
       const rawStamp = cache && keyed
         ? await getLoadStamp(useEdgeMemCache, keyed, toolDb, new Date(), keyed === "opportunities" && needsHistory ? historyDb : undefined, keyed === "opportunities" && needsHistory ? historyDbOlder : undefined, toolOnOrigin ? "entity-origin" : "")
@@ -479,7 +480,7 @@ export async function handleMessage(
       const stamp = rawStamp === null
         ? null
         : usesLiveDeadlines
-          ? `${rawStamp}@${Math.floor(Date.now() / 300_000)}`
+          ? `${rawStamp}@${Math.floor(Date.now() / 300_000)}${attStamp ? `|att:${attStamp}` : ""}`
           : keyed
             ? `${rawStamp}@h${Math.floor(Date.now() / 3_600_000)}${attStamp ? `|att:${attStamp}` : ""}`
             : rawStamp;
@@ -552,7 +553,7 @@ export async function handleMessage(
             : `${what} is temporarily unavailable.${caution} Try again in a minute.`);
         }
         if (error instanceof HistoryOriginError) {
-          if (name === "get_opportunity" || name === "search_attachments") {
+          if (name === "get_opportunity" || (name === "search_attachments" && !acrossAttachments)) {
             return toolError(ARCHIVED_NOTICE_DOWN);
           }
           return toolError("SAM.gov 6-year historical archive is temporarily unavailable. Live active notices are still searchable (omit include_archived or set include_archived to false).");

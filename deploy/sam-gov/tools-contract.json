@@ -233,31 +233,160 @@
   },
   {
     "name": "search_attachments",
-    "description": "Search the text of the files attached to one SAM.gov notice: solicitations, statements of work, instructions, forms and other documents. Use it for details that titles and descriptions leave out, e.g. site visits, period of performance, liquidated damages or insurance requirements.\n\nTo check a notice's attachments for several words at once, pass its notice_id or solicitation_number: the answer gives the passages in each attachment that have any of them, with the page or sheet where the file has them, and says which words were not found. To read on, call get_opportunity with the notice_id, the attachment's attachment_index, and attachment_offset set to the passage's match_offset.\n\nOnly attachment text is searched, and many notices have none; use search_opportunities for titles and descriptions. Attachments are read for active notices in a rolling 90-day window.",
+    "description": "Search the text of the files attached to SAM.gov notices: solicitations, statements of work, instructions, forms and other documents. Use it for details that titles and descriptions leave out, e.g. site visits, period of performance, liquidated damages or insurance requirements. Results can be limited by agency, NAICS and product or service codes, set-aside, notice type, state, and posted and response dates.\n\nResults are notices, best match first, each with its best-matching attachments, a snippet around the match, and where it is; same_wording is how many other notices were found with the same words around the match, as with a standard clause. To check one notice's attachments for several words at once, pass its notice_id or solicitation_number: the answer then gives the passages in each attachment that have any of them, with the page or sheet where the file has them, and says which words were not found. To read on, call get_opportunity with the notice_id, attachment_index set to the attachment's attachment_index, and attachment_offset set to its match_offset.\n\nOnly attachment text is searched, and many notices have none; use search_opportunities for titles and descriptions. Attachments are read for active notices in a rolling 90-day window.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "keywords": {
           "type": "string",
           "maxLength": 300,
-          "description": "Words to look for; each word or phrase is looked for separately. Put phrases in double quotes, e.g. \"period of performance\". A word also finds its plural or singular but no other endings; for all of them end it with *, e.g. subcontract*. Put a minus or NOT before a word or quoted phrase to leave out passages that have it, e.g. travel -lodging."
+          "description": "Words that must all appear in one attachment, anywhere in it; with notice_id or solicitation_number, each word or phrase is looked for separately. Put phrases in double quotes, e.g. \"period of performance\". A word finds only itself, and with notice_id or solicitation_number its plural or singular too; for all its endings end it with *, e.g. subcontract*. Put a minus or NOT before a word or quoted phrase to leave out attachments that have it, e.g. travel -lodging; with notice_id or solicitation_number, it leaves out passages."
         },
         "notice_id": {
           "type": "string",
           "pattern": "^[0-9a-fA-F]{32}$",
-          "description": "Search this notice's attachments: its 32-character SAM.gov notice ID, from search_opportunities or an earlier answer."
+          "description": "Search only this notice's attachments: its 32-character SAM.gov notice ID, from search_opportunities or an earlier answer."
         },
         "solicitation_number": {
           "type": "string",
           "maxLength": 100,
-          "description": "Search this notice's attachments: its solicitation number, matched with or without its dashes. Used when notice_id is not given."
+          "description": "Search only this notice's attachments: its solicitation number, matched with or without its dashes. Used when notice_id is not given."
         },
         "max_passages": {
           "type": "integer",
           "minimum": 1,
           "maximum": 100,
           "default": 20,
-          "description": "Most passages to return from each attachment. Default 20."
+          "description": "Most passages to return from each attachment. Works only with notice_id or solicitation_number. Default 20."
+        },
+        "notice_types": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "Solicitation",
+              "Combined Synopsis/Solicitation",
+              "Presolicitation",
+              "Sources Sought",
+              "Special Notice",
+              "Award Notice",
+              "Justification",
+              "Justification and Approval (J&A)",
+              "Modification/Amendment/Cancel",
+              "Consolidate/(Substantially) Bundle",
+              "Sale of Surplus Property"
+            ]
+          },
+          "description": "Current notice types to include. Omit for all types."
+        },
+        "naics_codes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 50,
+          "description": "NAICS codes or prefixes (2 to 6 digits); a prefix such as 5415 matches every code under it."
+        },
+        "psc_codes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 50,
+          "description": "Product and service codes or prefixes, e.g. D3 or R425."
+        },
+        "set_aside_codes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "SBA",
+              "SBP",
+              "8A",
+              "8AN",
+              "HZC",
+              "HZS",
+              "SDVOSBC",
+              "SDVOSBS",
+              "WOSB",
+              "WOSBSS",
+              "EDWOSB",
+              "EDWOSBSS",
+              "VSA",
+              "VSS",
+              "ISBEE",
+              "IEE",
+              "BICiv",
+              "LAS",
+              "ESB",
+              "NONE"
+            ]
+          },
+          "description": "SAM.gov set-aside codes, e.g. SBA (total small business), 8A, SDVOSBC, WOSB, HZC. NONE means the notice says no set-aside was used."
+        },
+        "agency": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Text matched against the department, sub-tier, and office names, e.g. Army, Veterans Affairs, NSWC Dahlgren. Field activities post under their own office names, so a command name matches only its headquarters office (NAVSEA matches NAVSEA HQ, not NSWC or NUWC offices)."
+        },
+        "place_of_performance_state": {
+          "type": "string",
+          "pattern": "^[A-Za-z]{2}$",
+          "description": "Two-letter state code for the place of performance. Most notices leave the place of performance blank, so try office_state too."
+        },
+        "office_state": {
+          "type": "string",
+          "pattern": "^[A-Za-z]{2}$",
+          "description": "Two-letter state code of the contracting office. Filled in on nearly every notice, but an office's state is not always where the work happens."
+        },
+        "posted_from": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "description": "Earliest posted date, YYYY-MM-DD."
+        },
+        "posted_to": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "description": "Latest posted date, YYYY-MM-DD."
+        },
+        "deadline_from": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "description": "Earliest response deadline date, YYYY-MM-DD, in the deadline's own time zone."
+        },
+        "deadline_to": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "description": "Latest response deadline date, YYYY-MM-DD."
+        },
+        "include_past_deadlines": {
+          "type": "boolean",
+          "default": false,
+          "description": "Include notices whose response deadline has already passed and undated active notices posted over a year ago. SAM.gov keeps some notices active indefinitely after closing or without an archive date; by default they are left out. Award notices and justifications are included until their archive date, even when they list a past deadline, and so are undated notices posted within the past year."
+        },
+        "include_earlier_versions": {
+          "type": "boolean",
+          "default": false,
+          "description": "Include earlier versions of amended notices. SAM.gov's file lists every version of a notice as its own row; by default only the latest version of each is included."
+        },
+        "include_archived": {
+          "type": "boolean",
+          "default": false,
+          "description": "Include notices archived since their attachments were read, in addition to active notices. Setting include_archived to true also includes past-deadline notices unless deadline_from is set."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 50,
+          "default": 10,
+          "description": "Notices per call, 1 to 50."
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 25000,
+          "default": 0,
+          "description": "Matches to skip, for paging: use the next_offset of the previous answer."
         }
       },
       "required": [
