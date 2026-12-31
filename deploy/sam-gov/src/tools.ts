@@ -1,5 +1,5 @@
 import {batchRequest, runBatch, MAX_BATCH_NOTICES, type BatchSpec} from "./batch.ts";
-import {agencySuggestionNote, archivedAgencyNames, archivedAgencyTriples, closestAgencyNames, currentAgencyNames, type AgencyTriple, type NameCount} from "./agency-suggest.ts";
+import {abbreviatedWords, agencySuggestionNote, archivedAgencyNames, archivedAgencyTriples, closestAgencyNames, currentAgencyNames, type AgencyTriple, type NameCount} from "./agency-suggest.ts";
 import {FEW_MATCHES, keywordSuggestions} from "./keyword-variants.ts";
 import {assumedDeadlineOffset, dataFreshness, easternDate, easternTimestamp, easternToUtcIso, isEasternOffsetAt} from "./data-freshness.ts";
 import {ENTITY_TOOL, searchEntities} from "./entity-tools.ts";
@@ -742,6 +742,61 @@ export function parentSubTierForOfficeAgency(agency: string | undefined): string
   return OFFICE_AGENCY_PARENT_SUB_TIER[agencyAliasKey(agency).trim().toUpperCase()];
 }
 
+/** Joined abbreviations SAM.gov writes without a space, by the part users type, as GLOB patterns:
+ *  "MSCHQ NORFOLK", "W7M3 USPFO ACTIVITY GAANG 165" (each state's Air National Guard), "ACC AFRC SOCONS". */
+const JOINED_NAMES: Record<string, readonly string[]> = {
+  ANG: ["[A-Z][A-Z]ANG"], CONS: ["SOCONS", "ECONS"], FERMI: ["FERMILAB"], GWAC: ["GWACBRANCH"], MSC: ["MSCHQ"],
+  NAVSEA: ["NAVSEALOGCEN*"], NUWC: ["NAV*DIVNUWC"], PANTEX: ["PANTEXAS"], SOCOM: ["HQUSSOCOM"], USSOCOM: ["HQUSSOCOM"],
+};
+
+const asciiUpper = (t: string) => t.replace(/[a-z]/g, c => c.toUpperCase());
+
+/** GLOB patterns that find agency text as whole words in an upper-cased name with a space on each side, so "Labor" is
+ *  not in "LABORATORY" nor "Region 1" in "REGION 10". One pattern of every group must match. A plural still matches
+ *  ("Forest Service" finds "FOREST SERVICES"), except "State", which is not "UNITED STATES", and so do joined
+ *  abbreviations ("SOCOM" in "USSOCOM", "NAVAIR" in "NAVAIRSYSCOM"). */
+function wholeWordGlobs(text: string): string[][] {
+  const upper = asciiUpper(text);
+  const lit = (t: string) => t.replace(/[*?[]/g, "[$&]");
+  const last = /[A-Z0-9]*$/.exec(upper)![0];
+  const left = /^[A-Z]/.test(upper) ? "[^A-Z]" : /^[0-9]/.test(upper) ? "[^0-9]" : "";
+  // The end of an office code may be left off ("FA82" for FA8200); a plain number is whole.
+  const right = /[A-Z]$/.test(last) ? "[^A-Z]" : /^[0-9]+$/.test(last) ? "[^0-9]" : "";
+  const ends = [right];
+  if (/[A-Z]{3}$/.test(last) && !last.endsWith("S") && last !== "STATE") ends.push("S[^A-Z]");
+  // "Great Plains Region" posts as "GREAT PLAINS REGIONAL OFFICE" too.
+  if (last === "REGION") ends.push("AL[^A-Z]");
+  // A shortened word still finds the full one: "National Oceanic and Atmospheric Admin", "Naval Research Lab".
+  ends.push(...abbreviatedWords(last).map(full => full.slice(last.length)));
+  const word = /^[A-Z]{3,}$/.test(upper);
+  // Air Force buying offices add letters to a shared start: PZIM, PZIMA, PZIMB.
+  if (/^PZ[A-Z]*$/.test(last)) ends.splice(0, ends.length, "");
+  if (word) ends.push("SYS");
+  const whole = ends.map(end => `*${left}${lit(upper)}${end}*`);
+  if (word) whole.push(`*[^A-Z]US${upper}[^A-Z]*`);
+  if (Object.hasOwn(JOINED_NAMES, upper)) whole.push(...JOINED_NAMES[upper].map(g => `*[^A-Z]${g}[^A-Z]*`));
+  const fits = (g: string) => new TextEncoder().encode(g).length <= 50;
+  if (whole.every(fits)) return [whole];
+  // D1 refuses patterns over 50 bytes. The whole text is matched beside this, so for long text only its ends are.
+  const chars = Array.from(upper);
+  let n = chars.length;
+  const groups = () => [[`*${left}${lit(chars.slice(0, n).join(""))}*`], ends.map(end => `*${lit(chars.slice(-n).join(""))}${end}*`)];
+  while (!groups().flat().every(fits)) n--;
+  return groups();
+}
+
+/** A GLOB pattern of wholeWordGlobs as a regular expression. */
+function globRegExp(glob: string): RegExp {
+  const source = glob.replace(/\[(\^?)([^\]]+)\]|[\s\S]/g, (c, not: string | undefined, set: string | undefined) =>
+    set !== undefined ? `[${not}${set.replace("[", "\\[")}]` : c === "*" ? "[^]*" : c.replace(/[.+^$(){}|\\/\]]/, "\\$&"));
+  return new RegExp(`^${source}$`);
+}
+
+/** Text of USACE, NAVFAC and AFMC, whose names were checked one by one, is matched anywhere in a name. */
+function matchedAnywhere(agency: string): boolean {
+  return Boolean(parentSubTierForOfficeAgency(agency)) || agencyAliasKey(agency).trim().toUpperCase() === "USACE";
+}
+
 /** USPS state, D.C., territory and military codes. */
 const US_STATE_CODES = new Set<string>([
   "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "DC", "FL", "GA", "HI", "ID", "IL", "IN", "IA", "KS", "KY", "LA",
@@ -772,12 +827,12 @@ export async function agencyMissNote(db: Database, terms: string[]): Promise<{no
     return undefined;
   }
   if (!names.length) return undefined;
-  const upperNames = names.map(n => n.name.toUpperCase());
+  const plainNames = names.map(n => n.name);
   const notes: string[] = [];
   const suggestions: string[] = [];
   for (const text of texts) {
     const located = officeWithState(text);
-    if (agencyTextInNames(text, upperNames)) continue;
+    if (agencyTextInNames(text, plainNames)) continue;
     const close = closestAgencyNames(located ? located.office : text, names);
     notes.push(agencySuggestionNote(text, close));
     suggestions.push(...close.filter(c => !suggestions.includes(c)));
@@ -785,15 +840,11 @@ export async function agencyMissNote(db: Database, terms: string[]): Promise<{no
   return notes.length ? {note: notes.join(" "), suggestions} : undefined;
 }
 
-/** True when agency text (or, for "OFFICE, ST", its office part) is in one of the upper-cased names, read the way
- *  agencyPredicate matches: any expanded spelling contained in a name, runs of spaces read as one. */
-function agencyTextInNames(text: string, upperNames: string[]): boolean {
+/** True when agency text (or, for "OFFICE, ST", its office part) is in one of the names, read the way
+ *  agencyPredicate matches. */
+function agencyTextInNames(text: string, names: string[]): boolean {
   const located = officeWithState(text);
-  const wanted = [text, ...(located ? [located.office] : [])]
-    .flatMap(t => expandAgencyTerms(t))
-    .map(t => t.toUpperCase().replace(/\s+/g, " ").trim())
-    .filter(Boolean);
-  return wanted.some(w => upperNames.some(n => n.includes(w)));
+  return [text, ...(located ? [located.office] : [])].some(t => names.some(agencyNameTest(t)));
 }
 
 /** True only when every agency text is canonical-free and in no current name and (for each archive shard given) no
@@ -804,8 +855,8 @@ export async function agencyKnownNowhere(db: Database, terms: string[], historyD
   if (!texts.length) return false;
   if (texts.some(t => canonicalDepartment(t) || canonicalSubTier(t) || parentSubTierForOfficeAgency(t))) return false;
   const missesAll = (names: NameCount[]) => {
-    const upper = names.map(n => n.name.toUpperCase());
-    return texts.every(t => !agencyTextInNames(t, upper));
+    const plain = names.map(n => n.name);
+    return texts.every(t => !agencyTextInNames(t, plain));
   };
   try {
     // The current list is cheap and settles most text; the archive's list is read only for text it does not have.
@@ -823,19 +874,23 @@ export async function agencyKnownNowhere(db: Database, terms: string[], historyD
 /** Most exact names one archive agency predicate may list; broader text is matched with LIKE as before. */
 const MAX_EXACT_AGENCY_NAMES = 200;
 
-/** Whether agencyNamePredicate's LIKE clauses for `agency` match a name: the same spellings, ASCII case only, and
- *  runs of spaces read as one the same way. */
+/** Whether agencyNamePredicate's clauses for `agency` match a name: the same spellings, whole words, ASCII case only,
+ *  and runs of spaces read as one the same way. */
 function agencyNameTest(agency: string): (name: string | null) => boolean {
-  const fold = (t: string) => t.replace(/[A-Z]/g, c => c.toLowerCase());
+  const anywhere = matchedAnywhere(agency);
   const terms = expandAgencyTerms(agency).map(term => {
     const spaced = /\s/.test(term.trim());
-    return {spaced, text: fold(spaced ? term.trim().replace(/\s+/g, " ") : term)};
+    const text = asciiUpper(spaced ? term.trim().replace(/\s+/g, " ") : term);
+    return {spaced, text, words: anywhere ? [] : wholeWordGlobs(text).map(group => group.map(globRegExp))};
   });
   return name => {
     if (name === null) return false;
-    const raw = fold(name);
+    const raw = asciiUpper(name);
     const single = raw.replaceAll("  ", " ").replaceAll("  ", " ");
-    return terms.some(t => (t.spaced ? single : raw).includes(t.text));
+    return terms.some(t => {
+      const read = t.spaced ? single : raw;
+      return read.includes(t.text) && t.words.every(group => group.some(re => re.test(` ${read} `)));
+    });
   };
 }
 
@@ -945,10 +1000,10 @@ export async function resolveAgencyTerms(db: Database, agency: string | undefine
 export function agencyListPredicate(
   terms: string[],
   columns: string[] = ["o.department", "o.sub_tier", "o.office"],
-  opts?: {escapeWildcards?: boolean},
+  opts?: {escapeWildcards?: boolean; fewParams?: boolean},
 ): {sql: string; params: unknown[]} {
   if (terms.length === 1) return agencyPredicate(terms[0], columns, opts);
-  const parts = terms.map(term => agencyPredicate(term, columns, opts));
+  const parts = terms.map(term => agencyPredicate(term, columns, {...opts, fewParams: true}));
   return {sql: `(${parts.map(p => `(${p.sql})`).join(" OR ")})`, params: parts.flatMap(p => p.params)};
 }
 
@@ -959,7 +1014,7 @@ export function agencyListPredicate(
 export function agencyPredicate(
   agency: string,
   columns: string[] = ["o.department", "o.sub_tier", "o.office"],
-  opts?: {escapeWildcards?: boolean},
+  opts?: {escapeWildcards?: boolean; fewParams?: boolean},
 ): {sql: string; params: unknown[]} {
   // "NAVSUP FLC Norfolk, VA": SAM.gov's own "OFFICE, ST" spelling, or the office text with a contracting office in
   // that state (December 2026: the Explorer read "VA" as Veterans Affairs and answered with all 2,216 VA notices).
@@ -981,7 +1036,7 @@ export function agencyPredicate(
 function agencyNamePredicate(
   agency: string,
   columns: string[],
-  opts?: {escapeWildcards?: boolean},
+  opts?: {escapeWildcards?: boolean; fewParams?: boolean},
 ): {sql: string; params: unknown[]} {
   const canon = canonicalDepartment(agency);
   const deptCol = columns.find(c => c === "department" || c.endsWith(".department"));
@@ -1007,6 +1062,11 @@ function agencyNamePredicate(
   const terms = expandAgencyTerms(agency);
   const clauses: string[] = [];
   const params: unknown[] = [];
+  const anywhere = matchedAnywhere(agency);
+  // Every name on one line each. A list of agencies, or text with many spellings, is matched on it with one parameter
+  // in place of three (slower), to stay within D1's 100.
+  const together = !anywhere && terms.length > (opts?.fewParams ? 1 : 4);
+  const joined = `(' ' || ${effectiveCols.map(c => `coalesce(${c}, '')`).join(" || ' ' || char(10) || ' ' || ")} || ' ')`;
   for (const term of terms) {
     // Always match % and _ literally (escaped), so alerts, MCP tools, Explorer search and
     // Explorer changes give the same rows for the same agency text. opts.escapeWildcards is
@@ -1018,20 +1078,29 @@ function agencyNamePredicate(
     const spaced = /\s/.test(term.trim());
     const text = spaced ? term.trim().replace(/\s+/g, " ") : term;
     const col = (c: string) => spaced ? `(CASE WHEN instr(${c}, '  ') > 0 THEN replace(replace(${c}, '  ', ' '), '  ', ' ') ELSE ${c} END)` : c;
+    const names = spaced ? `replace(replace(${joined}, '  ', ' '), '  ', ' ')` : joined;
     const escaped = text.replace(/[\\%_]/g, c => `\\${c}`);
     const like = `%${escaped}%`;
-    if (new TextEncoder().encode(like).length <= 50) {
-      for (const c of effectiveCols) {
-        clauses.push(`${col(c)} LIKE ? ESCAPE '\\'`);
-        params.push(like);
-      }
-    } else {
-      const needle = text.toLowerCase();
-      for (const c of effectiveCols) {
-        clauses.push(`instr(lower(${col(c)}), ?) > 0`);
-        params.push(needle);
-      }
+    const short = new TextEncoder().encode(like).length <= 50;
+    const found: string[] = [];
+    for (const c of together ? [names] : effectiveCols.map(col)) {
+      found.push(short ? `${c} LIKE ? ESCAPE '\\'` : `instr(lower(${c}), ?) > 0`);
+      params.push(short ? like : text.toLowerCase());
     }
+    if (anywhere) {
+      clauses.push(...found);
+      continue;
+    }
+    // Then the word ends, looked at only in names that have the text.
+    const words = wholeWordGlobs(text);
+    const ends = words.map(group => `(${group.map(() => `upper(${names}) GLOB ?`).join(" OR ")})`).join(" AND ");
+    // Most names have the text between spaces in capitals (or its last word in full), which is quicker to see.
+    const last = /[A-Z]*$/.exec(asciiUpper(text))![0];
+    const [full] = abbreviatedWords(last);
+    const plain = `* ${asciiUpper(text).replace(/[*?[]/g, "[$&]")}${full ? full.slice(last.length) : " "}*`;
+    const quick = new TextEncoder().encode(plain).length <= 50;
+    clauses.push(`((${found.join(" OR ")}) AND ${quick ? `(${joined} GLOB ? OR ${ends})` : ends})`);
+    params.push(...(quick ? [plain] : []), ...words.flat());
   }
   if (parentSub && subTierCol && officeCol) {
     return {sql: `(${subTierCol} = ? AND (${clauses.join(" OR ")}))`, params: [parentSub, ...params]};
@@ -1182,13 +1251,18 @@ export function buildQuery(args: Args, now: Date, opts: QueryOptions = {}): Quer
     // Undated non-award notices posted over a year ago are stale SAM.gov
     // records left active without an archive date; treat them as expired.
     const undatedCutoff = new Date(now.getTime() - 365 * 86_400_000).toISOString().slice(0, 10);
+    // A search by latest deadline is for real deadlines: one before the posting date would always pass deadline_to.
+    // Undated notices never do, so the whole exception is left out.
+    const dueBy = date(args, "deadline_to") !== undefined;
     q.where.push(
       // A deadline before the posting date is a typo in SAM.gov's data (e.g. a year off); treat it like
       // an undated notice instead of hiding an open solicitation as expired.
-      `(o.notice_type IN (${NO_RESPONSE_TYPES.map(() => "?").join(", ")}) OR o.response_deadline_utc >= ? OR ((o.response_deadline_utc IS NULL OR substr(o.response_deadline_utc, 1, 10) < o.posted_date) AND o.posted_date >= ?))`,
+      `(o.notice_type IN (${NO_RESPONSE_TYPES.map(() => "?").join(", ")}) OR o.response_deadline_utc >= ?${dueBy ? "" : " OR ((o.response_deadline_utc IS NULL OR substr(o.response_deadline_utc, 1, 10) < o.posted_date) AND o.posted_date >= ?)"})`,
     );
-    q.params.push(...NO_RESPONSE_TYPES, now.toISOString().slice(0, 19) + "Z", undatedCutoff);
-    q.notes.push("Notices whose response deadline has passed and undated notices posted over a year ago are excluded (award notices and justifications are kept). A notice whose deadline is before its posted date, a SAM.gov data error, is kept like an undated notice if it was posted within the past year. Set include_past_deadlines to true to include them.");
+    q.params.push(...NO_RESPONSE_TYPES, now.toISOString().slice(0, 19) + "Z", ...(dueBy ? [] : [undatedCutoff]));
+    q.notes.push(dueBy
+      ? "Notices whose response deadline has passed are excluded (award notices and justifications are kept). With deadline_to set, so is a notice whose deadline is before its posted date, a SAM.gov data error. Set include_past_deadlines to true to include them."
+      : "Notices whose response deadline has passed and undated notices posted over a year ago are excluded (award notices and justifications are kept). A notice whose deadline is before its posted date, a SAM.gov data error, is kept like an undated notice if it was posted within the past year. Set include_past_deadlines to true to include them.");
   }
   return q;
 }

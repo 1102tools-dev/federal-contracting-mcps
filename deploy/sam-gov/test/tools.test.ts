@@ -2312,8 +2312,8 @@ test("Opus audit: blank-NAICS bucket keeps archived no-response count, all-skipp
   // T2-12: agency text with % or _ matches literally on every path (Explorer used to strip them).
   for (const opts of [undefined, {escapeWildcards: true}, {escapeWildcards: false}]) {
     const p = agencyPredicate("A_B%", ["o.department", "o.sub_tier", "o.office"], opts);
-    assert.equal(p.sql, "(o.department LIKE ? ESCAPE '\\' OR o.sub_tier LIKE ? ESCAPE '\\' OR o.office LIKE ? ESCAPE '\\')");
-    assert.deepEqual(p.params, ["%A\\_B\\%%", "%A\\_B\\%%", "%A\\_B\\%%"]);
+    assert.ok(p.sql.startsWith("(((o.department LIKE ? ESCAPE '\\' OR o.sub_tier LIKE ? ESCAPE '\\' OR o.office LIKE ? ESCAPE '\\') AND "), p.sql);
+    assert.deepEqual(p.params, ["%A\\_B\\%%", "%A\\_B\\%%", "%A\\_B\\%%", "* A_B% *", "*[^A-Z]A_B%*"]);
   }
 
   // Round 2 P1: include_archived=true must not drop active rows whose archive_date is yesterday
