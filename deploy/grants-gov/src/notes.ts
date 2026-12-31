@@ -27,7 +27,7 @@ export const NOTES = {
   keywords_or_ignored: /^(?:OR|NEAR|\|)(?: and (?:OR|NEAR|\|))* (?:was|were) ignored in keywords: every word must match\./,
   keywords_symbol_ignored: new RegExp([
     /^\* was ignored after "/, /^(?:\*, )?\?, \^ and ~ were ignored /, /^(?:A dash with a space after it|! before a word) was ignored in keywords, /, /^Symbols are not searched, so /, /^[A-Za-z_]+: was ignored in keywords: /, /^"[^"]*" was read as "[^"]*", a number to look for; /,
-    /^Symbols beside a word or number are not searched: /, /^"(?:not|\p{L}+n't)" was left out of the search\./u, /^NOT was ignored at the end of keywords: /, /^A quotation mark in keywords has no partner, /,
+    /^Symbols beside a word or number are not searched: /, /^"(?:not|\p{L}+n't)" was left out of the search\./u, /^NOT was ignored at the end of keywords: /, /^[^\p{L}\p{N}]+ was ignored in "[^]*": the only symbols matched are /u, /^A quotation mark in keywords has no partner, /,
   ].map(pattern => pattern.source).join("|"), "u"),
   keywords_read_as: /^Words in single quotes were read as a phrase: |^IT in keywords was read as information technology /,
   keywords_cost_sharing: /^(?:"(?:no|without)" was left out of the search\. )?Keywords find (?:opportunities|attachments) that mention cost sharing or matching, /,
@@ -75,6 +75,7 @@ export const NOTES = {
   words_not_found: /^Not found in any of this opportunity's attachments that have text: /,
   words_left_out: /^Found only in passages that were left out: /,
   attachments_without_text: /^\d+ of this opportunity's \d+ attachments? (?:has|have) no text here, so /,
+  attachments_same_text: /^\d+ of this opportunity's \d+ attachments (?:has|have) the same text as another one, so /,
   more_passages: /^Showing \d+ of \d+ passages\. /,
   attachments_shared: /^\d+ opportunit(?:y matches|ies match) only through (?:a file that is|files that are) also attached /,
   attachment_text_only: /^Only the text of attachments is searched here, /,

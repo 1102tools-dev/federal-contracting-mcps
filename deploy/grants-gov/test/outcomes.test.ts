@@ -77,7 +77,7 @@ const REVISED = [{opportunity_id: 101, name: "NOFO.pdf", folder: "Full Announcem
 const EXPIRED = [{opportunity_id: 101, name: "PAR.html", status: "pointer", reason: "points_to_other_site"},
   {opportunity_id: 101, name: "Expired PAR", source: "nih_guide", url: "https://grants.nih.gov/par", text: "Lobbying certification, expired.", page_state: "expired"},
   {opportunity_id: 101, name: "ANNOUNCEMENT.pdf", text: "Telehealth."}];
-const LONGER = [{opportunity_id: 102, name: "NOFO.pdf", text: `Telehealth. ${"Filler words. ".repeat(40)}Telehealth.`}, {opportunity_id: 102, name: "Map.png", status: "skipped", reason: "image"},
+const LONGER = [{opportunity_id: 102, name: "NOFO.pdf", text: `Telehealth. ${"Filler words. ".repeat(40)}Telehealth.`}, {opportunity_id: 102, name: "NOFO again.pdf", text: `Telehealth. ${"Filler words. ".repeat(40)}Telehealth.`}, {opportunity_id: 102, name: "Map.png", status: "skipped", reason: "image"},
   ...["ANNOUNCEMENT.pdf", "Terms.pdf", "Forms.pdf"].map(name => ({opportunity_id: 101, name, text: "Telehealth."}))];
 const SOURCES = [{ATTACHMENTS_DB: attachmentsD1()}, {ATTACHMENTS_DB: attachmentsD1(buildAttachments(":memory:", REVISED))}, {ATTACHMENTS_DB: attachmentsD1(buildAttachments(":memory:", EXPIRED))}, {ATTACHMENTS_DB: attachmentsD1(buildAttachments(":memory:", LONGER))}, {ATTACHMENTS_DB: attachmentsD1(buildAttachments(":memory:", undefined, {schema_version: "4"}))},
   {ATTACHMENTS_DB: attachmentsD1(buildAttachments(":memory:", undefined, {daily_file_date: "2026-11-01"}))},

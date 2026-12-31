@@ -6,6 +6,7 @@
 // bucket that is missing, empty or failing fails only a call that asks for what is
 // in it: a search, or one attachment's text. Any other answer says so in a note.
 import {ToolError, quoted, spaced} from "./args.ts";
+import {NOTED_FILES, apart, isDoubtful, isIn, isNotIn, placesOf, plainText, type Exact} from "./exact.ts";
 import {note, type Note} from "./notes.ts";
 import type {Py} from "./pyjson.ts";
 import type {Database} from "./tools.ts";
@@ -465,17 +466,79 @@ export interface Found {
   repeat: boolean;
 }
 
-export type Hits = {state: "ok"; run: Run; found: Map<number, Row[]>} | {state: Exclude<State, "ok">};
+/** `read`: the files that match by what their text says, and not by the index alone. */
+export type Hits = {state: "ok"; run: Run; found: Map<number, Row[]>; read: Set<string>} | {state: Exclude<State, "ok">};
+
+/** What to look for in every attachment: the query, and its words and those to leave out with what the index cannot tell of them. */
+export interface Sought {
+  match: string;
+  exact: Exact[];
+  without: {exact: Exact[]} | null;
+}
+
+const HITS = "WITH hits AS MATERIALIZED (SELECT rowid AS at, bm25(files_fts) AS score FROM files_fts WHERE files_fts MATCH ?) "
+  + "SELECT a.opportunity_id, a.position, a.file_id, hits.score FROM hits JOIN files f ON f.rowid = hits.at "
+  + "JOIN attachments a ON a.file_id = f.file_id ORDER BY hits.score, a.opportunity_id DESC, a.position";
+const FILES_WITH = "SELECT f.file_id FROM files_fts JOIN files f ON f.rowid = files_fts.rowid WHERE files_fts MATCH ?";
+/** Texts read at a time: all of them together are 100 MB. */
+const TEXTS_AT_ONCE = 100;
+
+/** Those of some files whose text passes; `fails`: a quicker look at it first. */
+async function filesThat(db: Database, files: string[], passes: (plain: string, text: string, file: string) => boolean, fails: (text: string, file: string) => boolean = () => false): Promise<Set<string>> {
+  const kept = new Set<string>();
+  for (let i = 0; i < files.length; i += TEXTS_AT_ONCE) {
+    const some = files.slice(i, i + TEXTS_AT_ONCE);
+    const {results} = await db.prepare("SELECT file_id, text FROM files WHERE file_id IN (SELECT value FROM json_each(?))").bind(JSON.stringify(some)).all();
+    // The file was replaced by a new one since they were listed.
+    if (results.length < some.length) throw new Error("the attachments changed");
+    for (const {file_id, text} of results) if (!fails(text, file_id) && passes(plainText(text), text, file_id)) kept.add(file_id);
+  }
+  return kept;
+}
+
+const oneOf = (matches: string[]): string => `(${matches.join(" OR ")})`;
+
+/** Every attachment that has every word, and none to leave out, best first. Where the index is not enough, it names the files that
+ * could have a word, and their text is read. */
+async function matching({match, exact, without}: Sought, db: Database): Promise<{run: Run; rows: Row[]; read: Set<string>}> {
+  const doubtful = exact.filter(isDoubtful);
+  const unwanted = without?.exact ?? [];
+  const unwantedMaybe = unwanted.flatMap(({sure, maybe, noted}) => [...(noted ? sure : []), ...maybe.map(way => way.match)]);
+  if (!doubtful.length && !unwanted.some(isDoubtful)) {
+    const [meta, rows] = await db.batch([db.prepare(META), db.prepare(HITS).bind(match)]);
+    return {run: loadedRun(meta.results), rows: rows.results, read: new Set()};
+  }
+  const leaveOut = unwanted.flatMap(({sure, noted}) => (noted ? [] : sure));
+  const query = (ways: (term: Exact) => string[]) => `(${exact.map(term => oneOf(ways(term))).join(" AND ")})${leaveOut.length ? ` NOT ${oneOf(leaveOut)}` : ""}`;
+  // Files with every word for certain, and files that may have.
+  const certain = exact.every(({sure}) => sure.length) ? query(({sure}) => sure) : null;
+  const unsure = exact.filter(({maybe}) => maybe.length);
+  const possible = unsure.length ? query(term => [...(unsure.length > 1 || term !== unsure[0] ? term.sure : []), ...term.maybe.map(way => way.match)]) : null;
+  const noted = certain !== null && doubtful.some(term => term.noted);
+  const [meta, ...answers] = await db.batch([db.prepare(META), ...(certain ? [db.prepare(HITS).bind(certain)] : []), ...(possible ? [db.prepare(certain ? FILES_WITH : HITS).bind(possible)] : []),
+    ...(unwantedMaybe.length ? [db.prepare(FILES_WITH).bind(oneOf(unwantedMaybe))] : []), ...(noted ? [db.prepare(FILES_WITH).bind(`${certain} AND (${NOTED_FILES})`)] : [])]);
+  const run = loadedRun(meta.results);
+  const next = () => answers.shift()!.results;
+  const ids = (some: Row[]) => new Set(some.map(row => row.file_id as string));
+  const rows = certain ? next() : [];
+  const sure = ids(rows);
+  const others = possible ? next().filter(row => !sure.has(row.file_id)) : [];
+  const [suspects, withNotes] = [unwantedMaybe.length ? ids(next()) : new Set<string>(), noted ? ids(next()) : new Set<string>()];
+  const toRead = [...ids([...rows, ...others])].filter(file => !sure.has(file) || suspects.has(file) || withNotes.has(file));
+  // Of a file the index did not find for certain, a search with one such word knows that it does not have `sure`.
+  const lone = (file: string) => doubtful.length === 1 && !sure.has(file);
+  const having = await filesThat(db, toRead, (plain, _, file) => doubtful.every(term => isIn(lone(file) ? {...term, finds: []} : term, plain)) && !unwanted.some(term => isDoubtful(term) && isIn(term, plain)),
+    (text, file) => doubtful.some(term => isNotIn(term, text, lone(file))));
+  const read = new Set([...having].filter(file => !sure.has(file) || withNotes.has(file)));
+  // Few searches find more than the index is certain of: only then are those scored.
+  const scored = !certain ? others : [...read].some(file => !sure.has(file)) ? (await db.prepare(HITS).bind(possible!).all()).results.filter(row => !sure.has(row.file_id)) : [];
+  const lacking = new Set(toRead.filter(file => !having.has(file)));
+  return {run, rows: [...rows, ...scored].filter(row => (sure.has(row.file_id) ? !lacking.has(row.file_id) : having.has(row.file_id))), read};
+}
 
 /** Every attachment whose text matches, by opportunity, best first. */
-export async function findAttachments(db: Database, match: string): Promise<Hits> {
-  const result = await attempt("search", async () => {
-    const [meta, rows] = await db.batch([db.prepare(META), db.prepare(
-      "WITH hits AS MATERIALIZED (SELECT rowid AS at, bm25(files_fts) AS score FROM files_fts WHERE files_fts MATCH ?) "
-      + "SELECT a.opportunity_id, a.position, a.file_id, hits.score FROM hits JOIN files f ON f.rowid = hits.at "
-      + "JOIN attachments a ON a.file_id = f.file_id ORDER BY hits.score, a.opportunity_id DESC, a.position").bind(match)]);
-    return {run: loadedRun(meta.results), rows: rows.results};
-  });
+export async function findAttachments(db: Database, sought: Sought): Promise<Hits> {
+  const result = await attempt("search", () => matching(sought, db));
   if (result.state !== "ok") return result;
   const found = new Map<number, Row[]>();
   for (const row of result.value.rows) {
@@ -484,7 +547,7 @@ export async function findAttachments(db: Database, match: string): Promise<Hits
     // The same file listed twice under one opportunity.
     else if (!files.some(file => file.file_id === row.file_id)) files.push(row);
   }
-  return {state: "ok", run: result.value.run, found};
+  return {state: "ok", run: result.value.run, found, read: result.value.read};
 }
 
 /** Best match first, each file speaking for one opportunity only: those that match just by a file already counted for
@@ -517,8 +580,8 @@ export interface Shown {
 
 /** What to show for one page of results: each one's best matches, older versions of the announcement after the rest and
  * newest first, numbered as get_grant numbers them, with the words around each match and where they are.
- * `phrases`: the part of the search in quotes, which the words shown are to have in them. */
-export async function shownMatches(db: Database, match: string, phrases: string | null, page: Found[]): Promise<{shown: Map<number, Shown>; words: Words} | null> {
+ * `phrases`: the part of the search in quotes, which the words shown are to have in them. `known`: files whose text, not the index, says where. */
+export async function shownMatches(db: Database, {match, exact}: Sought, phrases: string | null, page: Found[], known: Set<string>): Promise<{shown: Map<number, Shown>; words: Words} | null> {
   if (!page.length) return {shown: new Map(), words: new Map()};
   const result = await attempt("search", async () => {
     const {results} = await db.prepare("SELECT * FROM attachments WHERE opportunity_id IN (SELECT value FROM json_each(?))").bind(JSON.stringify(page.map(({id}) => id))).all();
@@ -535,7 +598,8 @@ export async function shownMatches(db: Database, match: string, phrases: string 
       return [id, {files: matching.slice(0, FILES_SHOWN), newest: newest(listed),
         others: matching.slice(FILES_SHOWN).map(({position}) => position as number).sort((a, b) => a - b), outdated: outdatedPage(listed)}];
     }));
-    const ids = [...new Set([...shown.values()].flatMap(({files}) => files.map(file => file.file_id as string)))];
+    const all = [...new Set([...shown.values()].flatMap(({files}) => files.map(file => file.file_id as string)))];
+    const ids = all.filter(id => !known.has(id));
     const read = async (query: string, wanted: string[]): Promise<Row[]> => (wanted.length ? (await db.prepare(
       `SELECT f.file_id, f.text, snippet(files_fts, 0, '', '', '${CUT}', ${SNIPPET_WORDS}) AS snippet FROM files_fts JOIN files f ON f.rowid = files_fts.rowid `
       + "WHERE files_fts MATCH ? AND files_fts.rowid IN (SELECT rowid FROM files WHERE file_id IN (SELECT value FROM json_each(?)))").bind(query, JSON.stringify(wanted)).all()).results : []);
@@ -543,7 +607,9 @@ export async function shownMatches(db: Database, match: string, phrases: string 
     const rows = phrases === null ? [] : await read(`(${match})${` AND (${phrases})`.repeat(PHRASE_WEIGHT)}`, ids);
     // The phrases were ones to leave out, or are in none of these.
     rows.push(...await read(match, ids.filter(id => !rows.some(row => row.file_id === id))));
-    return {shown, words: new Map(rows.map(row => [row.file_id as string, passage(row)]))};
+    const words: Words = new Map(rows.map(row => [row.file_id as string, passage(row)]));
+    await filesThat(db, all.filter(id => known.has(id)), (plain, text, id) => Boolean(words.set(id, bestPassage(text, plain, exact))));
+    return {shown, words};
   });
   return result.state === "ok" ? result.value : null;
 }
@@ -558,6 +624,16 @@ function passage({text, snippet}: Row): {snippet: string; offset: number | null}
   const at = text.indexOf(words);
   return {snippet: `${start ? "..." : ""}${tidy(words)}${end ? "..." : ""}`, offset: at < 0 ? null : lengthOf(text.slice(0, at))};
 }
+
+/** The same from a text that was looked through: the passage with the most of the words, those in quotes first. */
+function bestPassage(text: string, plain: string, exact: Exact[]): {snippet: string; offset: number | null} {
+  const weight = ({words}: Passage) => exact.reduce((sum, {word, quoted}) => sum + (words.has(word) ? quoted ? PHRASE_WEIGHT : 1 : 0), 0);
+  const [best] = together(exact.flatMap(term => placesOf(term, plain).map(([from, to]) => ({from, to, word: term.word})))).sort((a, b) => weight(b) - weight(a) || a.from - b.from);
+  if (!best) return {snippet: "", offset: null};
+  const [start, end] = around(text, best);
+  return {snippet: snippetOf(text, start, end), offset: lengthOf(text.slice(0, start))};
+}
+const snippetOf = (text: string, start: number, end: number): string => `${start ? "..." : ""}${tidy(text.slice(start, end))}${end < text.length ? "..." : ""}`;
 
 // ---------- search inside one opportunity ----------
 
@@ -589,23 +665,23 @@ export interface Inside {
   files: Row[];
   /** The different texts looked in. */
   searched: number;
+  /** Attachments with the same text as an earlier one, `same`, by position. */
+  repeated: {position: number; same: number}[];
   withoutText: Row[];
   matching: Matching[];
 }
 
-/** A text's matches, by word: where highlight() put its marks. */
-function marks(marked: string): {text: string; spans: [number, number][]} {
+/** Where highlight() put its marks in a text. */
+function marks(marked: string): [number, number][] {
   const [head, ...rest] = marked.split(OPEN_MARK);
-  const plain = [head];
   const spans: [number, number][] = [];
   let at = head.length;
   for (const piece of rest) {
     const length = piece.indexOf(CLOSE_MARK);
     spans.push([at, at + length]);
-    plain.push(piece.slice(0, length), piece.slice(length + CLOSE_MARK.length));
     at += piece.length - CLOSE_MARK.length;
   }
-  return {text: plain.join(""), spans};
+  return spans;
 }
 
 /** Matches close together are one passage. */
@@ -621,31 +697,36 @@ function together(spans: {from: number; to: number; word: string}[]): Passage[] 
   return passages;
 }
 
-/** Every passage with any of the words, in one opportunity's attachments; only their own texts are read. `without`: a query for the
- * words to leave out. A passage that shows one is left out, and not the whole attachment: an announcement of 100 pages has nearly every word somewhere. */
-export async function insideAttachments(db: Database, words: {word: string; match: string}[], without: string | null, id: number): Promise<{state: "ok"; run: Run; inside: Inside} | {state: Exclude<State, "ok">}> {
+/** Every passage with any of the words, in one opportunity's attachments; only their own texts are read. `without`: the words to
+ * leave out. A passage that shows one is left out, and not the whole attachment: an announcement of 100 pages has nearly every word somewhere. */
+export async function insideAttachments(db: Database, words: Exact[], without: Exact[] | null, id: number): Promise<{state: "ok"; run: Run; inside: Inside} | {state: Exclude<State, "ok">}> {
   const result = await attempt("search", async () => {
     // One batch, so the list, the texts and the run are of the same file.
-    const [meta, rows, ...marked] = await db.batch([db.prepare(META), db.prepare("SELECT * FROM attachments WHERE opportunity_id = ?").bind(id),
-      ...[...words.map(({match}) => match), ...(without === null ? [] : [without])].map(match => db.prepare(`SELECT f.file_id, highlight(files_fts, 0, '${OPEN_MARK}', '${CLOSE_MARK}') AS marked FROM files_fts JOIN files f ON f.rowid = files_fts.rowid `
-        + "WHERE files_fts MATCH ? AND files_fts.rowid IN (SELECT rowid FROM files WHERE file_id IN (SELECT file_id FROM attachments WHERE opportunity_id = ?))").bind(match, id))]);
+    const terms = [...words, ...(without ?? [])];
+    const searched = terms.filter(({sure}) => sure.length);
+    const [meta, rows, all, ...marked] = await db.batch([db.prepare(META), db.prepare("SELECT * FROM attachments WHERE opportunity_id = ?").bind(id),
+      db.prepare("SELECT file_id, text FROM files WHERE file_id IN (SELECT file_id FROM attachments WHERE opportunity_id = ?)").bind(terms.length ? id : null),
+      ...searched.map(({sure}) => db.prepare(`SELECT f.file_id, highlight(files_fts, 0, '${OPEN_MARK}', '${CLOSE_MARK}') AS marked FROM files_fts JOIN files f ON f.rowid = files_fts.rowid `
+        + "WHERE files_fts MATCH ? AND files_fts.rowid IN (SELECT rowid FROM files WHERE file_id IN (SELECT file_id FROM attachments WHERE opportunity_id = ?))").bind(sure.join(" OR "), id))]);
     const run = loadedRun(meta.results);
     const texts = new Map<string, {text: string; spans: {from: number; to: number; word: string}[]; matches: Map<string, number>}>();
     const unwanted = new Map<string, [number, number][]>();
-    marked.forEach(({results}, i) => {
-      for (const row of results) {
-        const {text, spans} = marks(row.marked);
-        if (i === words.length) {
-          unwanted.set(row.file_id, spans);
-          continue;
+    for (const {file_id, text} of all.results) {
+      const plain = plainText(text);
+      const found = {text, spans: [] as {from: number; to: number; word: string}[], matches: new Map<string, number>()};
+      terms.forEach((term, i) => {
+        const row = marked[searched.indexOf(term)]?.results.find(row => row.file_id === file_id);
+        // What the index found, but for the reader's own words; and what only the text tells.
+        const places = apart([...(row ? marks(row.marked).filter(([from, to]) => plain[from] !== " " && plain[to - 1] !== " ") : []), ...placesOf(term, plain)]);
+        if (!places.length) return;
+        if (i >= words.length) unwanted.set(file_id, [...(unwanted.get(file_id) ?? []), ...places]);
+        else {
+          found.matches.set(term.word, places.length);
+          for (const [from, to] of places) found.spans.push({from, to, word: term.word});
         }
-        const {word} = words[i];
-        if (!texts.has(row.file_id)) texts.set(row.file_id, {text, spans: [], matches: new Map()});
-        const found = texts.get(row.file_id)!;
-        found.matches.set(word, spans.length);
-        for (const [from, to] of spans) found.spans.push({from, to, word});
-      }
-    });
+      });
+      if (found.matches.size) texts.set(file_id, found);
+    }
     const found = new Map([...texts].map(([file, {text, spans, matches}]) => {
       const all = together(spans);
       const out = unwanted.get(file) ?? [];
@@ -656,11 +737,18 @@ export async function insideAttachments(db: Database, words: {word: string; matc
       return [file, {text, matches, passages, leftOut: all.length - passages.length}];
     }));
     const files = inOrder(rows.results);
-    const seen = new Set<string>();
-    // The same file listed twice under one opportunity is read once.
-    const read = files.filter(({status, file_id}) => status === "text" && !seen.has(file_id) && seen.add(file_id));
+    const seen = new Map<string, Row>();
+    const repeated: Inside["repeated"] = [];
+    // The same text listed twice under one opportunity is read once.
+    const read = files.filter(file => {
+      if (file.status !== "text") return false;
+      const first = seen.get(file.file_id);
+      if (first) repeated.push({position: file.position, same: first.position});
+      else seen.set(file.file_id, file);
+      return !first;
+    });
     return {run, inside: {
-      files, searched: read.length,
+      files, searched: read.length, repeated,
       // A pointer whose page was read is that page.
       withoutText: files.filter(({status, source}, i) => status !== "text" && !(status === "pointer" && source === "grants_gov" && files[i + 1]?.source !== "grants_gov" && files[i + 1]?.status === "text")),
       matching: read.flatMap(file => (found.has(file.file_id) ? [{file, ...found.get(file.file_id)!}] : [])),
@@ -711,7 +799,7 @@ export function insideFiles(matching: Matching[], words: string[], chosen: Set<P
         // Counted on from the passage before, so a long text is gone through once.
         characters += start >= at && wide ? lengthOf(text.slice(at, start)) : start >= at ? start - at : -lengthOf(text.slice(start, at));
         at = start;
-        return {match_offset: characters, words: words.filter(word => passage.words.has(word)), snippet: `${start ? "..." : ""}${tidy(text.slice(start, end))}${end < text.length ? "..." : ""}`};
+        return {match_offset: characters, words: words.filter(word => passage.words.has(word)), snippet: snippetOf(text, start, end)};
       }),
     };
   }) as Py;

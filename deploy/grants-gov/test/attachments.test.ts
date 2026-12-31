@@ -230,7 +230,7 @@ test("with a word and a phrase in quotes, the snippet and match_offset are at th
 test("a quoted phrase found by its plural or another spelling: the snippet and match_offset are at the wording the text has", async () => {
   for (const [keywords, wording] of [['tribal "letter of intent"', "Letters of intent are due"], ['tribal "letters of intent"', "A letter of intent is due"], ['tribal "institution of higher education"', "Institutions of higher education may apply"],
     ['tribal "SF-424"', "Send the SF424 form"], ['tribal "SF424 form"', "Send the SF-424 form"], ['tribal "nonprofit organization"', "Non-profit organizations may apply"], ['tribal "cost share"', "Cost sharing is required"],
-    ['tribal "cost sharing requirement"', "The cost-share requirements apply"], ['tribal "$25,000"', "Up to 25000 each"], ['tribal "10% de minimis"', "The 10 percent de minimis rate"], ['tribal "letter* of intent"', "Letters of intent are due"],
+    ['tribal "cost sharing requirement"', "The cost-share requirements apply"], ['tribal "25,000"', "Up to 25000 each"], ['tribal "10% de minimis"', "The 10 percent de minimis rate"], ['tribal "letter* of intent"', "Letters of intent are due"],
     ['tribal "health care" "letter of intent"', "Healthcare letters of intent are due"]] as const) {
     const env = over([one(`Tribal lands, tribal governments and tribes. ${"Filler words. ".repeat(300)}\u{1F600} ${wording}. ${"More words. ".repeat(300)}`)]);
     const {results: [result]} = await search({keywords}, env);
