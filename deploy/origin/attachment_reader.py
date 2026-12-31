@@ -29,6 +29,7 @@ an exception:
 """
 from __future__ import annotations
 
+import codecs
 import datetime as dt
 import io
 import multiprocessing
@@ -1452,20 +1453,23 @@ _RTF_CHARS = {
     "ldblquote": "\u201c", "rdblquote": "\u201d", "emspace": " ", "enspace": " ", "qmspace": " ",
 }
 RTF_STRUCK = {"strike", "striked", "deleted"}
+RTF_BREAKS = {"par", "sect", "page", "row"}  # where the wording of a text box is put in
 
 
 def rtf_to_text(data: bytes, source: Source) -> str:
     """Plain text of an RTF document; for `source.corrected` without what is struck out or deleted in it, unless
-    `source.word_strikes` is off."""
+    `source.word_strikes` is off, and with its text boxes, each after the paragraph or table row it is in."""
     s = data.decode("latin-1")
     out: list[str] = []
-    stack: list[tuple[bool, int, frozenset[str]]] = []
-    skip = False
+    stack: list[tuple[int, int, frozenset[str]]] = []
+    skip = 0        # 1: a group a reader may ignore, which can hold a text box; 2: one without document text
+    boxes: list[str] = []  # read, not put in yet
+    around: list[tuple[int, list[str]]] = []  # per open text box, how deep it is and the text it stands in
     marks: frozenset[str] = frozenset()  # which of RTF_STRUCK are on
     struck: list[str] = []  # the wording left out since the last that stays
     uc = 1          # characters of fallback text after each \uN
     fallback = 0    # fallback characters still to drop
-    codepage = "cp1252"
+    decoder = codecs.getincrementaldecoder("cp1252")("replace")  # keeps the first byte of a two-byte character
     dropped = False
 
     def add(text: str, always: bool = False) -> None:
@@ -1482,17 +1486,31 @@ def rtf_to_text(data: bytes, source: Source) -> str:
                 out.append(" ")
         out.append(text)
 
-    for m in _RTF_TOKEN.finditer(s):
+    def close_box() -> None:
+        nonlocal out
+        add("", always=True)
+        boxes.append("".join(out).strip())
+        out = around.pop()[1]
+
+    def put_in_boxes() -> None:
+        out.extend(f"{box}\n" for box in boxes if box)
+        boxes.clear()
+
+    at = 0
+    while m := _RTF_TOKEN.search(s, at):
+        at = m.end()
         word, arg, hexc, sym, brace, plain = m.groups()
         if brace == "{":
             stack.append((skip, uc, marks))
             fallback = 0
         elif brace == "}":
-            skip, uc, marks = stack.pop() if stack else (False, 1, frozenset())
+            if around and around[-1][0] == len(stack):
+                close_box()
+            skip, uc, marks = stack.pop() if stack else (0, 1, frozenset())
             fallback = 0
         elif sym is not None:
             if sym == "*":
-                skip = True  # an ignorable destination: metadata this reader does not use
+                skip = max(skip, 1)  # an ignorable destination: metadata this reader does not use
             elif skip:
                 pass
             elif sym in "\\{}":
@@ -1507,16 +1525,20 @@ def rtf_to_text(data: bytes, source: Source) -> str:
             if fallback:
                 fallback -= 1
             elif not skip:
-                add(bytes([int(hexc, 16)]).decode(codepage, "replace"))
+                add(decoder.decode(bytes([int(hexc, 16)])))
         elif word is not None:
             if word in _RTF_SKIP:
-                skip = True
+                skip = 2
+            elif word == "shptxt" and source.corrected and skip < 2:
+                around.append((len(stack), out))
+                out, skip = [], 0
+            elif word == "shprslt" and source.corrected:
+                skip = 2  # the shape once more, for older readers
             elif word == "ansicpg" and arg:
-                codepage = f"cp{arg}"
                 try:
-                    b"a".decode(codepage)
+                    decoder = codecs.getincrementaldecoder(f"cp{arg}")("replace")
                 except LookupError:
-                    codepage = "cp1252"
+                    pass
             elif word == "uc" and arg:
                 uc = int(arg)
             elif word == "u" and arg:
@@ -1525,9 +1547,11 @@ def rtf_to_text(data: bytes, source: Source) -> str:
                     add(chr(n + 65536 if n < 0 else n))
                 fallback = uc
             elif word == "bin" and arg:
-                pass
+                at += max(0, int(arg))  # that many bytes of data, not RTF
             elif not skip and word in _RTF_CHARS:
                 add(_RTF_CHARS[word], always=True)
+                if word in RTF_BREAKS and not around:
+                    put_in_boxes()
             elif source.corrected and source.word_strikes and word in RTF_STRUCK:
                 marks = marks - {word} if arg == "0" else marks | {word}
             elif word == "plain":
@@ -1538,9 +1562,19 @@ def rtf_to_text(data: bytes, source: Source) -> str:
                 plain = plain[drop:]
                 fallback -= drop
             if not skip and plain:
+                if decoder.getstate()[0]:  # the second byte of a character, written as itself
+                    add(decoder.decode(plain[:1].encode("latin-1")))
+                    plain = plain[1:]
                 add(plain)
+    while around:  # the file ends within a text box
+        close_box()
     add("", always=True)
+    if boxes:
+        out.append("\n")
+        put_in_boxes()
     text = "".join(out).replace("\r", "")
+    # A character past U+FFFF is written as two halves.
+    text = text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
     text = re.sub(r"[ \t]+\n", "\n", text)
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
     return f"{STRUCK_FILE}\n{text}" if dropped and text else text
