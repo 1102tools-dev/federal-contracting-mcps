@@ -93,3 +93,13 @@ def test_no_query_of_a_search_across_notices_is_refused(server):
     answers = search(server, [args for args, _ in cases])
     assert [one for one in answers if one["refused"] or one["error"] or one["backend"] != "origin"] == []
     assert [(one["args"], sorted(one["found"])) for one in answers] == cases
+
+
+def test_no_query_of_a_search_by_solicitation_number_is_refused(server, tmp_path):
+    with sqlite3.connect(tmp_path / "notices.sqlite") as db:
+        db.execute("UPDATE opportunities SET solicitation_number = 'W9124M-27-Q-A007' WHERE notice_id IN (?, ?)", (A, B))
+    with sqlite3.connect(tmp_path / "history.sqlite") as db:
+        db.execute("UPDATE archived_opportunities SET solicitation_number = 'W9124M27QA007' WHERE notice_id = ?", (D,))
+    [found, none] = search(server, [{"keywords": word, "solicitation_number": "W9124M27QA007"} for word in ('"zero trust"', "hovercraft")])
+    assert [found["refused"], found["error"], none["refused"], none["error"]] == [[], None, [], None]
+    assert (found["found"], found["total"], none["found"], none["total"]) == ([["a", False], ["d", True]], 2, [], 0)

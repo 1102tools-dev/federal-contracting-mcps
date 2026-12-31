@@ -2,7 +2,7 @@
 // (tests/test_sam_attachments_index.py, which also checks that it is what that code makes).
 import assert from "node:assert/strict";
 import {beforeEach, test} from "node:test";
-import {acrossNotices, attachmentIndexDb, attachmentTerms, insideNotice, type Filters} from "../src/attachment-search.ts";
+import {acrossNotices, attachmentIndexDb, attachmentTerms, insideNotice, insideShared, type Filters} from "../src/attachment-search.ts";
 import {boxHealth} from "../src/box-first.ts";
 import type {Database} from "../src/public-types.ts";
 import {buildQuery} from "../src/tools.ts";
@@ -69,6 +69,27 @@ test("inside one notice: the same file attached twice is one, and a match at a c
   for (const {match_offset, snippet} of long.files[0].passages) assert.ok(text.slice(match_offset).startsWith(snippet.replace(/^\.\.\.|\.\.\.$/g, "")));
   const words = await inside(C, "offerors", {perFile: 5, most: 60});
   assert.deepEqual([words.passages_shown, words.passages_total > 5, words.files[0].matches_by_word.offerors], [5, true, 140]);
+});
+
+test("inside notices that share a number: each gets a passage first, and a file seen before gets more only where there is room", async () => {
+  const number = {solicitation_number: "S-1"};
+  const db = origin({}, {[A]: number, [B]: number, [E]: {...number, posted_at: "2026-12-10 10:00:00"}});
+  const ask = async (more: object) => {
+    const found = await insideShared(db, {forms: ["s-1"], columns: "o.notice_id, o.posted_at", terms: attachmentTerms("contractor insurance women"), ...more});
+    assert.equal(found.state, "ok");
+    return found as Extract<typeof found, {state: "ok"}>;
+  };
+  const all = await ask({});
+  const total = all.notices.reduce((sum, {inside}) => sum + inside.passages_total, 0);
+  assert.deepEqual([all.sharing, all.notices.length], [3, 3]);
+  for (const {row, inside} of all.notices) {
+    const alone = await insideNotice(db, {noticeId: row.notice_id, terms: attachmentTerms("contractor insurance women")});
+    assert.deepEqual({state: "ok", ...inside}, alone);
+  }
+  const few = await ask({most: 3});
+  assert.deepEqual([few.notices.reduce((sum, {inside}) => sum + inside.passages_shown, 0), few.notices.reduce((sum, {inside}) => sum + inside.passages_total, 0)], [3, total]);
+  const none = await insideShared(db, {forms: ["S-2"], columns: "o.notice_id, o.posted_at", terms: attachmentTerms("insurance")});
+  assert.deepEqual(none, {state: "ok", index_updated_at: all.index_updated_at, sharing: 0, newest: null, notices: []});
 });
 
 test("inside a notice that is not in the index", async () => {

@@ -38,7 +38,7 @@ function notices() {
 }
 function asked(sqlite: DatabaseSync) {
   const prepare = (sql: string) => ({bind: (...values: any[]) => ({all: async () => ({results: sqlite.prepare(sql).all(...values) as any[]})})});
-  return {prepare, batch: async (all: any[]) => Promise.all(all.map(one => one.all()))} as any;
+  return {sqlite, prepare, batch: async (all: any[]) => Promise.all(all.map(one => one.all()))} as any;
 }
 /** The archive, with one notice whose attachments are in the index. */
 function archive() {
@@ -74,6 +74,114 @@ test("passages come with their file, page, offset and words, and the words found
 test("a solicitation number finds its notice with or without dashes, in either case", async () => {
   for (const solicitation_number of ["W9124M-27-Q-A007", "W9124M27QA007", "w9124m27qa007"]) {
     assert.equal((await search({keywords: "insurance", solicitation_number})).results[0].notice_id, A, solicitation_number);
+  }
+});
+
+/** search_attachments with these notices under one solicitation number, in the notices and in the index's copy of them. */
+type Shared = Record<string, {posted: string; type: string; number?: string; latest?: number}>;
+function sharing(shared: Shared) {
+  const fields = Object.fromEntries(Object.entries(shared).map(([id, {posted, type, number = "SOL-SHARED", latest = 1}]) =>
+    [id, {solicitation_number: number, posted_date: posted, posted_at: `${posted} 10:00:00`, notice_type: type, is_latest: latest}]));
+  const [db, history] = [notices(), archive()];
+  for (const [id, row] of Object.entries(fields)) {
+    for (const [on, table] of [[db, "opportunities"], [history, "archived_opportunities"]]) {
+      on.sqlite.prepare(`UPDATE ${table} SET ${Object.keys(row).map(key => `${key} = ?`).join(", ")} WHERE notice_id = ?`).run(...Object.values(row), id);
+    }
+  }
+  // The index's server has the same rows.
+  const index = origin({}, Object.fromEntries(Object.keys(shared).map(id => {
+    const row = db.sqlite.prepare("SELECT * FROM opportunities WHERE notice_id = ?").get(id) ?? history.sqlite.prepare("SELECT * FROM archived_opportunities WHERE notice_id = ?").get(id);
+    return [id, Object.fromEntries(Object.entries(row).filter(([key, value]) => key !== "rowid" && value !== null)) as Record<string, string | number>];
+  })));
+  return {index, ask: (args: object, {files = bucket(), archived = false, from = index as any} = {}): Promise<any> =>
+    searchAttachments(db, {solicitation_number: "SOL-SHARED", ...args} as any, NOW, archived ? history : undefined, undefined, files, from)};
+}
+const SHARED_NOTE = / notices share this solicitation number; /;
+
+test("a shared solicitation number: an old notice without files does not hide a newer one that has them", async () => {
+  // get_opportunity opens the special notice: justifications come after other types there.
+  const {ask, index} = sharing({[BARE]: {posted: "2026-11-01", type: "Special Notice"}, [A]: {posted: "2026-12-20", type: "Justification"}});
+  const found = await ask({keywords: '"zero trust architecture"'});
+  assert.deepEqual([found.total_matches, found.returned, found.next_offset], [1, 1, null]);
+  const [notice] = found.results;
+  assert.deepEqual([notice.notice_id, notice.notice_type, notice.posted_date, notice.link], [A, "Justification", "2026-12-20", `https://sam.gov/opp/${A}/view`]);
+  assert.deepEqual(notice.attachments[0].passages.map(({page}: any) => page), [1, 3]);
+  // One notice was searched, so the answer is that notice's own.
+  const alone = await search({keywords: '"zero trust architecture"', notice_id: A});
+  assert.deepEqual(found.notes, alone.notes);
+  assert.deepEqual(notice.attachments, alone.results[0].attachments);
+  assert.equal(index.asked.filter(sql => sql.includes("match_spans")).length, 1, "the attachments are searched once, not once for each notice");
+  const nothing = await ask({keywords: "hovercraft"});
+  assert.deepEqual([nothing.total_matches, nothing.results], [0, []]);
+  assert.match(nothing.notes[0], /^Not found in any of this notice's attachments that have text: "hovercraft"\.$/);
+});
+
+test("a shared solicitation number: every notice with text is searched, newest first, and the answer says so", async () => {
+  const {ask, index} = sharing({[E]: {posted: "2026-10-20", type: "Sources Sought"}, [BARE]: {posted: "2026-11-01", type: "Solicitation"}, [A]: {posted: "2026-12-20", type: "Justification"}});
+  const found = await ask({keywords: "insurance hovercraft"});
+  assert.deepEqual([found.total_matches, found.returned], [2, 2]);
+  assert.deepEqual(found.results.map(({notice_id, notice_type, posted_date}: any) => [notice_id, notice_type, posted_date]), [[A, "Justification", "2026-12-20"], [E, "Sources Sought", "2026-10-20"]]);
+  // Both have the same form: each shows it, under its own attachment_index.
+  for (const {attachments, words_not_found} of found.results) {
+    assert.deepEqual([attachments.length, attachments[0].passages.length > 0, words_not_found], [1, true, ["hovercraft"]]);
+  }
+  assert.equal(found.notes[0], "3 notices share this solicitation number; the 2 with searchable attachment text were all searched.");
+  assert.ok(found.notes.includes(`Not found in any of these notices' attachments that have text: "hovercraft".`));
+  const scan = found.notes.find((note: string) => note.includes("scan.pdf"));
+  assert.match(scan, new RegExp(`^1 of these notices' \\d+ attachments has no text here, so it was not searched: scan\\.pdf\\. Open it on SAM\\.gov: https://sam\\.gov/opp/${A}/view$`));
+  assert.ok(!found.notes.some((note: string) => /this notice|No attachments/.test(note)), JSON.stringify(found.notes));
+  assert.equal(index.asked.filter(sql => sql.includes("match_spans")).length, 2, "one search for each word");
+  // Words that only one of them has: it alone is a result, and the others are still said to have been searched.
+  const one = await ask({keywords: '"zero trust architecture"'});
+  assert.deepEqual([one.results.map(({notice_id}: any) => notice_id), one.total_matches], [[A], 1]);
+  assert.match(one.notes[0], SHARED_NOTE);
+  const none = await ask({keywords: "hovercraft"});
+  assert.deepEqual([none.total_matches, none.results], [0, []]);
+  assert.match(none.notes[0], SHARED_NOTE);
+  const minus = await ask({keywords: "insurance -women"});
+  assert.ok(minus.notes.some((note: string) => note.includes("With a solicitation number, a minus leaves out passages, not whole attachments")), JSON.stringify(minus.notes));
+  // An earlier version is marked as in any other answer.
+  const versions = sharing({[A]: {posted: "2026-12-20", type: "Solicitation"}, [E]: {posted: "2026-12-10", type: "Solicitation", latest: 0}});
+  assert.deepEqual((await versions.ask({keywords: "insurance"})).results.map((row: any) => row.superseded_by_newer_version), [undefined, true]);
+});
+
+test("a shared solicitation number: with no attachments under it, the answer names the newest notice", async () => {
+  const {ask} = sharing({[OLD]: {posted: "2026-05-01", type: "Solicitation"}, [BARE]: {posted: "2026-12-29", type: "Award Notice"}});
+  const found = await ask({keywords: "insurance"});
+  assert.deepEqual([found.total_matches, found.results], [0, []]);
+  assert.equal(found.notes[0], `No attachments were found for this notice. It may have none, be newly posted, or have them on another site or behind a sign-in: see its SAM.gov page: https://sam.gov/opp/${BARE}/view`);
+  assert.ok(!found.notes.some((note: string) => SHARED_NOTE.test(note)));
+});
+
+test("a solicitation number only one notice has is answered as its notice_id is", async () => {
+  const {ask} = sharing({[A]: {posted: "2026-12-20", type: "Solicitation"}});
+  for (const keywords of ['"zero trust architecture" hovercraft', "insurance -women", "hovercraft"]) {
+    assert.deepEqual(await ask({keywords}), await ask({keywords, solicitation_number: undefined, notice_id: A}), keywords);
+  }
+});
+
+test("a shared solicitation number: other spellings and archived notices count, and each notice once", async () => {
+  const {ask} = sharing({[A]: {posted: "2026-12-20", type: "Solicitation", number: "W9124M-27-Q-A007"}, [E]: {posted: "2026-12-10", type: "Special Notice", number: "w9124m27qa007"}});
+  for (const solicitation_number of ["W9124M27QA007", "W9124M-27-Q-A007"]) assert.equal((await ask({keywords: "insurance", solicitation_number})).total_matches, 2, solicitation_number);
+  const old = sharing({[A]: {posted: "2026-12-20", type: "Award Notice"}, [D]: {posted: "2026-10-01", type: "Solicitation"}});
+  const found = await old.ask({keywords: '"zero trust architecture"'}, {archived: true});
+  assert.deepEqual(found.results.map(({notice_id, archived}: any) => [notice_id, archived]), [[A, undefined], [D, true]]);
+  assert.match(found.notes[0], /^2 notices share this solicitation number; the 2 with /);
+  assert.equal(found.source, (await old.ask({keywords: "quantum", solicitation_number: undefined, notice_id: D}, {archived: true})).source);
+  // C is in both lists of the index's copy, as on the day a notice is archived.
+  const both = sharing({[C]: {posted: "2026-12-01", type: "Solicitation"}, [A]: {posted: "2026-12-20", type: "Award Notice"}});
+  const twice = await both.ask({keywords: "offerors contractor", max_passages: 1}, {archived: true});
+  assert.deepEqual(twice.results.map(({notice_id}: any) => notice_id), [A, C]);
+  assert.match(twice.notes[0], /^2 notices share /);
+});
+
+test("a shared solicitation number: when the index or any of the files cannot be read, the answer gives no count", async () => {
+  const {ask} = sharing({[A]: {posted: "2026-12-20", type: "Solicitation"}, [E]: {posted: "2026-12-10", type: "Award Notice"}});
+  const broken = {get: async (key: string) => {if (key.includes(E)) throw new Error("no file"); return bucket().get(key);}} as any;
+  for (const how of [{from: down}, {files: broken}]) {
+    const found = await ask({keywords: "insurance"}, how);
+    assert.deepEqual([found.total_matches, found.searched, found.incomplete, found.results], [null, false, true, []]);
+    assert.ok(found.notes.includes(ATTACHMENT_SEARCH_UNAVAILABLE));
   }
 });
 
@@ -117,7 +225,9 @@ test("mistakes get a plain error", async () => {
     [{keywords: "insurance", notice_id: A, max_passages: 101}, /max_passages/],
     [{keywords: "insurance", sort: "newest"}, /^Unknown argument: sort\./],
     [{keywords: "insurance", notice_id: A, offset: 10}, /^offset must be 0 with notice_id: there is only one notice to list\./],
-    [{keywords: "insurance", solicitation_number: "SOL-B", agency: "Army", naics_codes: ["541"]}, /^Leave out naics_codes and agency with solicitation_number: only that notice's attachments are searched\.$/],
+    [{keywords: "insurance", solicitation_number: "SOL-B", agency: "Army", naics_codes: ["541"]}, /^Leave out naics_codes and agency with solicitation_number: only the attachments of notices with that number are searched\.$/],
+    [{keywords: "insurance", notice_id: B, agency: "Army"}, /^Leave out agency with notice_id: only that notice's attachments are searched\.$/],
+    [{keywords: "insurance", solicitation_number: "SOL-B", offset: 10}, /^offset must be 0 with solicitation_number: its notices are all listed at once\./],
     [{keywords: "insurance", max_passages: 5}, /^max_passages requires notice_id or solicitation_number\.$/],
     [{keywords: "insurance", limit: 51}, /^limit must be a whole number from 1 to 50\.$/],
     [{keywords: "insurance", naics_codes: ["x"]}, /naics_codes/],

@@ -250,7 +250,7 @@
         "solicitation_number": {
           "type": "string",
           "maxLength": 100,
-          "description": "Search only this notice's attachments: its solicitation number, matched with or without its dashes. Used when notice_id is not given."
+          "description": "Search only the attachments of notices with this solicitation number, matched with or without its dashes. Used when notice_id is not given."
         },
         "max_passages": {
           "type": "integer",
