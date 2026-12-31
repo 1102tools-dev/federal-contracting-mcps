@@ -93,4 +93,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SAM_NATIVE_VERSION: ${{ steps.tag.outputs.version }}
         run: |
-          gh release create "$GITHUB_REF_NAME" native-release-verification.json --verify-tag --title "SAM.gov hosted $SAM_NATIVE_VERSION" --notes 'Native keyless Worker release. Deployment SHA, six-tool contract, extract metadata, and real entity/exclusion lookups verified before publication.'
+          gh release create "$GITHUB_REF_NAME" native-release-verification.json --verify-tag --title "SAM.gov hosted $SAM_NATIVE_VERSION" --notes 'Native keyless Worker release. Deployment SHA, seven-tool contract, extract metadata, and real entity/exclusion lookups verified before publication.'

@@ -1,6 +1,6 @@
 # SAM.gov MCP: Testing
 
-1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **374 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`).
+1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`).
 
 ## What is tested
 
@@ -23,7 +23,7 @@ Hosted Worker (from `deploy/sam-gov`):
 
 ```sh
 npm run check                  # wrangler types + tsc --noEmit
-npm test                       # 338 offline Worker tests (~1.8s)
+npm test                       # offline Worker tests
 npm run contract               # verify tools-contract.json parity
 ```
 

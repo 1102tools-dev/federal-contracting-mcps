@@ -33,6 +33,7 @@ Hosted answers include source file names and dates. Extracted attachment text co
 - "Search archived sole-source justifications and award notices mentioning ServiceNow over the past 6 years."
 - "Pull solicitation [NOTICE ID] with its extracted attachment text, archived earlier notices, and any deadline or set-aside changes."
 - "Run a vendor check on [COMPANY or UEI]: registration status, socioeconomic codes, and any active exclusions."
+- "Search the attachments of active IT services solicitations for 'transition plan' and show the file and page of each match."
 
 ## Tools
 
