@@ -3163,11 +3163,14 @@ async function searchAcross(db: Database, args: Args, terms: Terms, keywordNotes
   const filters = await withAgencyShortCut(db, {...args, keywords: undefined}, shards);
   const q = buildQuery(filters, now, {includeArchivedMode: archived});
   const found = await acrossNotices(indexDb, {terms, active: q, ...(archived ? {archived: buildQuery(filters, now, {archivedTable: true, includeArchivedMode: true})} : {}), limit, offset});
-  const about = (table: string, columns: string, isArchived: boolean) => (on: Database) => on.prepare(`SELECT ${columns} FROM ${table} o WHERE o.notice_id IN (SELECT value FROM json_each(?))`)
-    .bind(JSON.stringify(found.state === "ok" ? found.notices.filter(notice => notice.archived === isArchived).map(({notice_id}) => notice_id) : []));
+  // Placeholders, not json_each: the origin server lets only the attachment index be asked with that.
+  const about = (on: Database, table: string, columns: string, isArchived: boolean) => {
+    const ids = found.state === "ok" ? found.notices.filter(notice => notice.archived === isArchived).map(({notice_id}) => notice_id) : [];
+    return ids.length ? on.prepare(`SELECT ${columns} FROM ${table} o WHERE o.notice_id IN (${ids.map(() => "?").join(", ")})`).bind(...ids) : undefined;
+  };
   const [{asOf, incomplete, results: [active]}, ...older] = await Promise.all([
-    readSnapshot(db, now, [about("opportunities", SUMMARY_COLUMNS, false)(db)]),
-    ...(found.state === "ok" && found.notices.some(notice => notice.archived) ? shards.map(async on => (await about("archived_opportunities", ARCHIVED_SUMMARY_COLUMNS, true)(on).all<Row>()).results) : []),
+    readSnapshot(db, now, [about(db, "opportunities", SUMMARY_COLUMNS, false)]),
+    ...shards.map(async on => (await about(on, "archived_opportunities", ARCHIVED_SUMMARY_COLUMNS, true)?.all<Row>())?.results ?? []),
   ]);
   const {notes: freshnessNotes, ...freshness} = opportunityFreshness(asOf, now, incomplete);
   const source = archived ? ARCHIVED_SOURCE : SOURCE;
