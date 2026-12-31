@@ -21,6 +21,8 @@ const PER_TEXT_BITS = 16;
 /** Around each match. Spelled out, since a text can hold any single character. MATCH_OPEN and MATCH_CLOSE in the server. */
 export const MARKS = ["[1102tools:<]", "[1102tools:>]"] as const;
 const [OPEN_MARK, CLOSE_MARK] = MARKS;
+/** In a page's text in the index, between its own words and the first ones of the next page. */
+const PAGE_END = "\x1d";
 
 /** What a tool says when a search is "unavailable", worded as Grants.gov's (searchFailed in deploy/grants-gov/src/attachments.ts). */
 export const ATTACHMENT_SEARCH_UNAVAILABLE = "Attachment search is unavailable right now. Try again shortly. search_opportunities still works, and get_opportunity still opens a notice's attachments.";
@@ -47,6 +49,10 @@ interface How {
   words: string[][];
   gaps: string[];
   star: boolean;
+  /** In place of the gaps, for a short code: "(", ")" and "-" have to be there too, or 8(a) is any 8 before an a. */
+  joins?: string[];
+  /** The number is a whole one: 675,008.12 is not in 2,675,008.12. */
+  number?: true;
 }
 export interface Terms {
   /** Each word or phrase as typed, and its FTS5 query. A caller may widen a query with spellings of its own: '("a" OR "b")'.
@@ -60,8 +66,13 @@ export interface Terms {
 
 /** Matched exactly where they touch a word; so is a dot in front of one. Without them C++ is C, and 50% is 50. */
 const SYMBOLS = "+#%$&@";
-/** What else says something. Other punctuation only parts words, as in 52.212-4, 24/7 or 8(a). */
+/** What else says something. Other punctuation only parts words, as in 52.212-4 or 24/7 (but see SHORT_CODE). */
 const OTHER_SYMBOLS = /[^\P{S}+$`\u00b4\u00a8]|[\u00a7\u00b6\u2030]/gu;
+
+/** 8(a) and A-10. Longer ones (52.212-4, SF-30, FA8652-26-R-0001) say enough by their words, and are also written with spaces. */
+const SHORT_CODE = /^[^\p{L}\p{N}]*(?:\d{1,2}\s*(\()\s*\p{L}\s*\)|\p{L}-\d{1,4}\p{L}?)[^\p{L}\p{N}]*$/u;
+/** A number with commas. */
+const LONG_NUMBER = /(?<!\d)\d{1,3}(?:,\d{3})+(?!\d)/;
 
 /** What stands before, between or after words, as How has it. */
 function gapOf(typed: string, first: boolean, last: boolean): string {
@@ -107,13 +118,17 @@ export function attachmentTerms(keywords: string, {plurals = false} = {}): Terms
     const star = /[\p{L}\p{N}\p{M}]{3}\*[^\p{L}\p{N}*]*$/u.test(raw);
     const parts = raw.split(/[\p{L}\p{N}\p{M}]+/u);
     const gaps = parts.map((gap, i) => gapOf(gap, i === 0, i === parts.length - 1));
-    const symbols = gaps.some(gap => gap.trim());
+    const signs = gaps.some(gap => gap.trim());
+    const code = signs ? null : raw.match(SHORT_CODE);
+    const joins = code ? (code[1] ? ["", "(", ")"] : ["", "-", ""]) : undefined;
+    const number = LONG_NUMBER.test(raw);
+    const symbols = signs || Boolean(joins) || number;
     const last = text.match(/\S+$/)![0];
     const forms = plurals && !star && !gaps.at(-1) ? endings(last) : [last];
-    const how: How = {words: [...text.split(" ").slice(0, -1).map(word => [word]), forms].map(all => all.map(word => word.normalize("NFC"))), gaps, star};
+    const how: How = {words: [...text.split(" ").slice(0, -1).map(word => [word]), forms].map(all => all.map(word => word.normalize("NFC"))), gaps, star, ...(joins ? {joins} : {}), ...(number ? {number} : {})};
     const match = star ? `"${text}"*` : anyOf(forms.map(form => `"${text.slice(0, -last.length)}${form}"`));
     // Shown as typed, without what surrounds it: 52.212-4, not 52 212 4.
-    const word = gaps[0] + raw.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}\p{M}]+$/gu, "").replace(/\s+/g, " ") + gaps.at(-1) + (star ? "*" : "");
+    const word = gaps[0] + raw.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}\p{M}]+$/gu, "").replace(/\s+/g, " ") + (code?.[1] ? ")" : gaps.at(-1)) + (star ? "*" : "");
     // In <word> they are brackets.
     const others = raw.replace(/^([^\p{L}\p{N}]*)<(.*)>([^\p{L}\p{N}]*)$/su, "$1$2$3").match(OTHER_SYMBOLS);
     if (others) ignored.push({symbols: [...new Set(others)].join(""), typed: raw.trim()});
@@ -458,7 +473,9 @@ async function lookInside(db: Database, {terms, perFile = 20, most = 60}: Inside
         passages_found: all.length, passages_left_out: leftOut.get(text) ?? 0,
         matches_by_word: Object.fromEntries(words.map(word => [word, counts.get(text)?.get(word) ?? 0])),
         passages: all.filter(passage => chosen.has(passage)).map(({id, page, at, from, to, words: has}) => {
-          const whole = texts.get(id)!;
+          // Only a phrase that goes over the page's end shows words of the next one.
+          const [both, pageEnd] = [texts.get(id)!, texts.get(id)!.indexOf(PAGE_END)];
+          const whole = pageEnd >= 0 && to <= pageEnd ? both.slice(0, pageEnd) : both;
           // Nor does its snippet show another sheet or slide.
           const [first, last] = page === null && sectioned.has(text) ? sectionOf(whole, from) : [0, whole.length];
           const [start, end] = around(whole, from, to, first, last);
@@ -665,6 +682,9 @@ export async function acrossNotices(db: Database | undefined, asked: {terms: Ter
   // NEAR takes nothing else.
   if (!matches.every(match => /^"[^"]*"\*?$/.test(match))) throw new RangeError("acrossNotices takes words and phrases without other spellings");
   const R = RANKING;
+  // Each look at one page for a word with * goes through every word it begins: thousands of pages are read in one go instead.
+  const starred = terms.words.some(({how}) => how.star);
+  const pagesOf = (from: string) => starred ? `passages_fts CROSS JOIN ${from} ON p.id = passages_fts.rowid` : `${from} CROSS JOIN passages_fts ON passages_fts.rowid = p.id`;
   const [all, any, several] = [allOf(matches), anyOf(matches), matches.length > 1];
   // Words with symbols are read in the pages, not in the index (exact_rank and exact_snippet in the server). What only leaves out has
   // no part in the ranking.
@@ -722,7 +742,7 @@ export async function acrossNotices(db: Database | undefined, asked: {terms: Ter
           FROM (SELECT id, t, s, m, near, pages FROM placed WHERE k <= ${R.perText} ORDER BY m DESC, k, s DESC LIMIT ?)),
 
         worded(id, t, s, m, near, pages, w) AS MATERIALIZED (${signed ? `SELECT p.*, wording(exact_snippet(q.packed, ?, '${OPEN_MARK}', '${CLOSE_MARK}', '', ${R.words})) FROM picked p CROSS JOIN passages q ON q.id = p.id`
-          : `SELECT p.*, wording(snippet(passages_fts, 0, '${OPEN_MARK}', '${CLOSE_MARK}', '', ${R.words})) FROM picked p CROSS JOIN passages_fts ON passages_fts.rowid = p.id WHERE passages_fts MATCH ?`}),
+          : `SELECT p.*, wording(snippet(passages_fts, 0, '${OPEN_MARK}', '${CLOSE_MARK}', '', ${R.words})) FROM ${pagesOf("picked p")} WHERE passages_fts MATCH ?`}),
         keyed(id, t, s, m, near, pages, aside, w) AS MATERIALIZED (SELECT o.id, o.t, o.s, o.m, o.near, o.pages, o.w LIKE 'x%', substr(o.w, j.value, 12) FROM worded o CROSS JOIN json_each('[2,14,26]') j WHERE length(o.w) > j.value),
         spread(w, notices) AS MATERIALIZED (SELECT w, count(DISTINCT nf.notice_id) FROM keyed k CROSS JOIN notice_files nf ON nf.text_id = k.t GROUP BY w),
         common(id, t, s, m, near, pages, aside, w, notices) AS MATERIALIZED (SELECT k.*, max(p.notices) OVER (PARTITION BY k.id) FROM keyed k CROSS JOIN spread p ON p.w = k.w),
@@ -756,7 +776,8 @@ export async function acrossNotices(db: Database | undefined, asked: {terms: Ter
   };
 
   return attempt(db, async db => {
-    let table = steps;
+    // The table has no numbers.
+    let table = steps && ![...terms.words, ...(terms.without?.symbols ?? [])].some(({how}) => how.number);
     const ask = () => {
       const {sql, params} = searchFor(table);
       return db.batch!([db.prepare(META).bind(), db.prepare(sql).bind(...params)]);
@@ -795,7 +816,7 @@ export async function acrossNotices(db: Database | undefined, asked: {terms: Ter
         placed(n, file, id, pages, k) AS MATERIALIZED (SELECT l.n, l.file, CASE WHEN ${text("c.id")} = b.t THEN c.id ELSE b.id END, b.pages, row_number() OVER (PARTITION BY l.n ORDER BY coalesce(${text("c.id")} = b.t, 0) DESC, b.s, l.file)
           FROM best b CROSS JOIN listed l ON l.t = b.t CROSS JOIN chosen c ON c.n = l.n WHERE b.k = 1),
         shown(id, snip) AS MATERIALIZED (${signed ? `SELECT i.id, exact_snippet(q.packed, ?, '', '', '${CUT}', ${SNIPPET_WORDS}) FROM (SELECT DISTINCT id FROM placed WHERE k <= ?) i CROSS JOIN passages q ON q.id = i.id`
-          : `SELECT i.id, snippet(passages_fts, 0, '', '', '${CUT}', ${SNIPPET_WORDS}) FROM (SELECT DISTINCT id FROM placed WHERE k <= ?) i CROSS JOIN passages_fts ON passages_fts.rowid = i.id WHERE passages_fts MATCH ?`})
+          : `SELECT p.id, snippet(passages_fts, 0, '', '', '${CUT}', ${SNIPPET_WORDS}) FROM ${pagesOf("(SELECT DISTINCT id FROM placed WHERE k <= ?) p")} WHERE passages_fts MATCH ?`})
       SELECT p.n AS notice_id, p.file, p.pages, f.filename, f.status, f.chars, s.snip, q.page, q.at, CASE WHEN s.id IS NOT NULL THEN unpack(q.packed) END AS text
       FROM placed p CROSS JOIN notice_files f ON f.notice_id = p.n AND f.file = p.file LEFT JOIN shown s ON s.id = p.id AND p.k <= ? LEFT JOIN passages q ON q.id = s.id
       ORDER BY p.n, p.k`)

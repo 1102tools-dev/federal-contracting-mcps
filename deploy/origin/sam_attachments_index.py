@@ -6,12 +6,16 @@ at any time: the next runs build it again. Nothing of it goes to Cloudflare.
 
   texts         every different text once: many notices attach the same file
   passages      a page of a text, or up to PASSAGE_CHARS of one without pages; id = text * 65536 + its number, so one text's
-                passages are a range of ids. The text is compressed; the view passages_text reads it (unpack)
-  passages_fts  the words of every passage as written (whole words, no stems), as in the Grants.gov attachments index
+                passages are a range of ids. The text is compressed; the view passages_text reads it (unpack). That of a page also
+                has the first words of the next one, after PAGE_END
+  passages_fts  the words of every passage as written (whole words, no stems), as in the Grants.gov attachments index, but for
+                those indexed_words writes otherwise: as many words, in the same order, so highlight() and snippet() stay right
   notice_files  every attachment of every notice, numbered as get_opportunity numbers them, with its text, if any
   notices       what each notice's bundle was when it was indexed (stamp)
-  symbol_words  the words with a symbol that touches them (C++, .NET, 50%), which passages_fts has without it (symbol_words)
+  symbol_words  the words with a symbol that touches them (C++, .NET, 50%), which passages_fts has without it (symbol_words), and codes such
+                as 8(a) and A-10 (short_codes)
   symbols_left  the texts whose symbol words are not in there yet; until there are none, searches do without the table
+  words_left    the texts indexed by code from before indexed_words
 
 What decides whether a text is indexed again is the text itself (its hash), so a file that is read again, corrected or put
 back is followed by itself. The words are those get_opportunity shows (served_text), so offsets are the same. What the
@@ -22,9 +26,12 @@ build takes several runs, goes on where it stopped, and is served only once ever
 
 By hand, as the account the job runs as: --check BUNDLES says how many texts were indexed before the reader's notes were left out
 and are still to be looked at, and --reindex-notes BUNDLES SYNC_LOCK does that (reindex_notes). --check-symbols BUNDLES and
---fill-symbols BUNDLES SYNC_LOCK do the same for the texts whose symbol words are still to be added (fill_symbols).
+--fill-symbols BUNDLES SYNC_LOCK do the same for the texts whose symbol words are still to be added (fill_symbols). --check-words BUNDLES
+says how many texts were indexed before indexed_words, and --renew BUNDLES SYNC_LOCK builds the whole index anew beside the served one
+(renew), which does what the other two do as well.
 """
 import argparse
+import collections
 import contextlib
 import fcntl
 import functools
@@ -60,6 +67,7 @@ COPY_BYTES = 32 * 1024 * 1024
 SYMBOLS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS symbol_words (word TEXT NOT NULL, passage INTEGER NOT NULL, PRIMARY KEY (word, passage)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS symbols_left (text INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS words_left (text INTEGER PRIMARY KEY);
 """
 SCHEMA = f"""
 -- AUTOINCREMENT: the number of a text that is gone never names another one.
@@ -103,20 +111,157 @@ def connect(path: Path, *, write: bool = False) -> sqlite3.Connection:
 _SPACE = " \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
 _PAGE = re.compile(r"^---\s*Page\s+(\d+)\s*---[ \t]*$", re.M)
 _NOTES = re.compile(r"^(?:--- \[|=== Form content \()", re.M)  # the job's own, after the last page
-_REMOVED = "[Unreadable text removed: this page's font has no character map"
 _WORD = re.compile(r"[^\W_]")
+_PAGE_SPLIT = re.compile(r"^(---\s*Page\s+\d+\s*---)[ \t]*$", re.M)
+# What get_opportunity shows in place of a page it does not show (deploy/sam-gov/src/attachments.ts).
+UNREADABLE_PAGE = "[Unreadable text removed: this page's font has no character map, so its text did not extract. Open the original on SAM.gov.]"
+VIEWER_PAGE = ("[This page only tells viewers to open the file in Adobe Reader (a dynamic form or PDF portfolio), so its content did not extract. "
+               "Open the original on SAM.gov.]")
+_VIEWER = re.compile(
+    r"If\s+this\s+message\s+is\s+not\s+eventually\s+replaced\s+by\s+the\s+proper\s+contents\s+of\s+the\s+document|open\s+this\s+PDF\s+portfolio\s+in"
+    r"|To\s+view\s+the\s+full\s+contents\s+of\s+this\s+document,\s+you\s+need\s+a\s+later\s+version\s+of\s+the\s+PDF\s+viewer", re.I)
+
+# From here to is_mostly_words as in sam-attachments/sync.py, which needs more than this file has.
+# What \s is in the hosted server's rules; Python's also has some control characters, which these rules count.
+_JS_SPACE = "\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+_NOT_COUNTED = re.compile(f"[{_JS_SPACE}_.\\-\u2013\u2014=*|\u2022\u00b7\u2500-\u257f]")
+_NOT_SPACE = re.compile(f"[^{_JS_SPACE}]")
+_LETTER_SHIFTS = (28, 29)
+_COMMON_WORDS = frozenset((
+    "the and for with that this from any not are will shall have been must which other all has may was "
+    "were its their such under each page date name number contract contractor section type system price item description "
+    "quantity unit total government project work office service services agency requirements required drawing notes").split())
+_SHIFTED_WORDS = [{"".join(chr(ord(ch) - by) for ch in form): word for word in _COMMON_WORDS
+                   for form in (word, word.capitalize(), word.upper())} for by in _LETTER_SHIFTS]
+# "the", "and" or "for" shifted: most files have none of these and stop here.
+_SHIFTED_HINTS = ("WKH", "DQG", "IRU", "7KH", "$QG", ")RU", "7+(", "$1'", ")25", "XLI", "ERH", "JSV", "8LI", "%RH", "*SV", "8,)", "%2(", "*36")
+_CONTROL_RE = re.compile("[\x01-\x08\x0e-\x1f\x7f-\x9f]")
+_NO_VOWEL = "B-DF-HJ-NP-TV-XZb-df-hj-np-tv-xz"
+_NO_WORD = re.compile(f"[{_NO_VOWEL}]+\\Z|.*?[{_NO_VOWEL}]{{5}}")
+
+
+@functools.lru_cache(maxsize=None)
+def _is_suspect(ch: str) -> bool:
+    """A control, private-use or unassigned character: a page without any is not judged by them."""
+    return ch == "\ufffd" or (ch not in _JS_SPACE and unicodedata.category(ch) in ("Cc", "Cn", "Co"))
+
+
+def _has_suspect(text: str) -> bool:
+    return any(map(_is_suspect, set(text)))
+
+
+def is_glyph_codes(text: str) -> bool:
+    """The hosted server's isUnreadableText, character for character."""
+    if not _has_suspect(text):
+        return False
+    counted = _NOT_COUNTED.sub("", text)
+    n = len(counted) + sum(ch > "\uffff" for ch in counted)  # it counts UTF-16 units
+    if n < 20:
+        return False
+    kinds = collections.Counter("\ufffd" if ch == "\ufffd" else unicodedata.category(ch) for ch in counted)
+    return (kinds["Cc"] + kinds["Cn"] + kinds["\ufffd"]) / n >= 0.04 or kinds["Co"] / n >= 0.3
+
+
+def is_coded_letters(text: str) -> bool:
+    """The hosted server's isCodedText: letters that stand for other letters. Drawings, part lists and equipment
+    tables have few words either way, so they are not taken for it."""
+    if any(hint in text for hint in _SHIFTED_HINTS):
+        words = re.split(f"[{_JS_SPACE}\x01-\x1f]+", text)
+        plain = sum(re.sub(r"[.,;:()]", "", word).lower() in _COMMON_WORDS for word in words)
+        for shifted in _SHIFTED_WORDS:
+            found = [shifted[word] for word in words if word in shifted]
+            if len(found) > plain and len(set(found)) >= 3:
+                return True
+    control = len(_CONTROL_RE.findall(text))
+    if not control or control < 0.01 * sum(1 + (ch > "\uffff") for ch in _NOT_SPACE.findall(text)):
+        return False
+    words = re.findall("[A-Za-z\u00c0-\u024f]{4,}", text)
+    return len(words) >= 20 and sum(not _NO_WORD.match(word) for word in words) < 0.75 * len(words)
+
+
+# The commonest pairs of letters in the words of 300 stored files: half of a word's pairs are among them, and few of a coded word's.
+_COMMON_PAIRS = frozenset((
+    "on er ti in nt re at te en io or co es ed al ra it de ct ce me st ac ic th ng an ro se tr le pr ar ri ta ve li ec is ns ma si em ll nc pe pa ca ha fi "
+    "ur di na ne ss su el to he il la vi nd qu as ch om ni ea po ge rt wi hi fo ov et ts ie ci pl ai rm da ir ou un us ol lo ui ia ag id cl rs sh mi fe iv").split())
+
+
+@functools.lru_cache(maxsize=65536)
+def _is_ordinary(word: str) -> bool:
+    if not word.isascii() or _NO_WORD.match(word):
+        return False
+    low = word.lower()
+    return 2 * sum(low[i:i + 2] in _COMMON_PAIRS for i in range(len(low) - 1)) >= len(low) - 1
+
+
+def is_mostly_words(text: str) -> bool:
+    """The hosted server's isMostlyWords: a page that reads as words although it has many control characters, such as one
+    with a code where each space should be, or a readable page with a coded footer."""
+    counted = _NOT_SPACE.findall(text)
+    n = sum(1 + (ch > "\uffff") for ch in counted)
+    control = len(_CONTROL_RE.findall(text))
+    if 2 * control > n or sum(unicodedata.category(ch) == "Co" for ch in counted) >= 0.3 * n:
+        return False
+    words = re.findall("[A-Za-z\u00c0-\u024f]{4,}", text)
+    if len(words) < 8 or sum(word.isascii() and not _NO_WORD.match(word) for word in words) < 0.3 * len(words):
+        return False
+    pieces = re.split(f"[{_JS_SPACE}\x01-\x1f]+", text)
+    if any(20 * sum(piece in shifted for piece in pieces) > len(words) for shifted in _SHIFTED_WORDS):
+        return False
+    return sum(len(word) for word in words if _is_ordinary(word)) >= 0.25 * (n - control)
+
+
+def _shown_page(page: str) -> tuple[str, bool]:
+    """A page as get_opportunity shows it, and whether that is a note in its place."""
+    signs = sum("\uf020" <= char <= "\uf07e" for char in page)
+    if signs and signs >= 0.5 * sum(1 + (char > "\uffff") for char in _NOT_SPACE.findall(page)):
+        page = re.sub("[\uf020-\uf07e]", lambda sign: chr(ord(sign[0]) - 0xF000), page)
+    if is_glyph_codes(page) or is_coded_letters(page):
+        if not is_mostly_words(page):
+            return f"\n{UNREADABLE_PAGE}\n\n", True
+        page = _CONTROL_RE.sub(" ", page)
+    if page.lstrip(_SPACE).startswith(UNREADABLE_PAGE):
+        return page, True
+    alone = page.strip(_SPACE)
+    if alone and units(alone) < 2000 and _VIEWER.search(alone):
+        return f"\n{VIEWER_PAGE}\n\n", True
+    return page, False
+
+
+def shown_text(text: str | None) -> tuple[str, int]:
+    """A stored text as get_opportunity shows it, and how many of its pages are not shown (cleanAttachmentTextDetailed in
+    deploy/sam-gov/src/attachments.ts)."""
+    text = re.sub("\r\n?", "\n", (text or "").replace("\0", ""))
+    text = re.sub("[\uf0a7\uf0b7\uf076]", "\u2022", text)
+    hidden = 0
+    if _has_suspect(text) or any(hint in text for hint in _SHIFTED_HINTS) or _VIEWER.search(text) or UNREADABLE_PAGE in text:
+        parts = _PAGE_SPLIT.split(text)
+        shown = False
+        for i in range(2 if len(parts) > 1 else 0, len(parts), 2):
+            parts[i], hides = _shown_page(parts[i])
+            hidden += hides
+            shown = shown or (not hides and bool(parts[i].strip(_SPACE)))
+        if hidden and not shown and (len(parts) == 1 or not parts[0].strip(_SPACE)):
+            return "", hidden
+        text = "".join(parts)
+    text = re.sub(r"\n{3,}", "\n\n", re.sub(r"[ \t]+\n", "\n", text)).strip(_SPACE)
+    # A lone half of a character pair cannot be stored.
+    return text.encode("utf-8", "replace").decode("utf-8"), hidden
 
 
 def served_text(text: str | None) -> str:
-    """A stored text as get_opportunity shows it (cleanAttachmentText in deploy/sam-gov/src/attachments.ts). The pages it
-    would hide as unreadable were already replaced by the job's corrections."""
-    text = re.sub("\r\n?", "\n", (text or "").replace("\0", ""))
-    text = re.sub("[\uf0a7\uf0b7\uf076]", "\u2022", text)
-    text = re.sub(r"\n{3,}", "\n\n", re.sub(r"[ \t]+\n", "\n", text)).strip(_SPACE)
-    if _REMOVED in text and not any(page.strip(_SPACE) and not page.lstrip(_SPACE).startswith(_REMOVED) for page in _PAGE.split(text)[::2]):
-        return ""
-    # A lone half of a character pair cannot be stored.
-    return text.encode("utf-8", "replace").decode("utf-8")
+    return shown_text(text)[0]
+
+
+def shown_status(file: dict, text: str, hidden: int) -> str | None:
+    """A file's status as get_opportunity gives it, for a file with text (attachmentDisplayStatus and pagesNeverRead there)."""
+    status = file.get("status")
+    if not text or status not in ("ok", "ok_ocr"):
+        return status
+    number = lambda name: file[name] if isinstance(file.get(name), (int, float)) else 0
+    pages, markers = number("pdf_pages"), len(_PAGE.findall(text))
+    without = pages - markers if pages and markers else 0
+    never_read = without > number("scanned_pages") or (number("extractor_version") < 2 and without >= 5 and without / pages >= 0.25)
+    return "partly_unreadable" if hidden or never_read else status
 
 
 def units(text: str) -> int:
@@ -201,6 +346,99 @@ def symbol_words(text: str) -> set[str]:
     return found
 
 
+# ---------- what is indexed otherwise than written ----------
+
+# Between a page's text and the first words of the next page, which a phrase that starts on the page may need.
+PAGE_END = "\x1d"
+# In the index such a word begins with this, so that only a phrase over the page's end finds it (_over_page_ends in sam-history/server.py).
+NEXT_PAGE = "\ue000"
+NEXT_WORDS, NEXT_CHARS = 16, 240
+# For the hyphen and line end inside a broken word: marks the index reads as part of a word and leaves out. As long as what they stand for,
+# which the query server puts back (_as_written).
+JOINED = "\u0331\u0330"
+_BROKEN = re.compile(r"(?<![\w-])([^\W\d_]{2,})-\n([^\W\d_]{2,})(?![\w-])")
+_LETTERS = re.compile(r"[^\W\d_]+")
+_OFTEN_HYPHENED = frozenset("anti cross hand high low multi non off on self semi well".split())  # before a hyphen that is one
+
+
+@functools.lru_cache(maxsize=None)
+def _single_characters() -> tuple[re.Pattern, dict[str, str]]:
+    """Single characters that stand for plain letters or digits (\ufb01, \u00b2, \u2082, \uff21), with those. Raised and lowered digits count only
+    after a letter: ft\u00b2 is ft2, but 10\u00b3 is not 103."""
+    plain, digits = {}, {}
+    for code in (*range(0xA0, 0x3400), *range(0xF900, 0x10000), *range(0x1D400, 0x1D800)):
+        char = chr(code)
+        kind, to = unicodedata.decomposition(char).partition(" ")[0], unicodedata.normalize("NFKC", char)
+        if not kind.startswith("<") or not char.isalnum() or not to.isalnum() or char in "\u00aa\u00ba":
+            continue
+        if not to.isdigit():
+            plain[char] = to
+        elif kind in ("<super>", "<sub>"):
+            digits[char] = to
+        elif unicodedata.category(char) == "Nd":
+            plain[char] = to
+    small = "".join(digits)
+    return re.compile(f"[{''.join(plain)}]|(?<=[^\\W\\d_{small}])[{small}]+"), {**plain, **digits}
+
+
+def plain_characters(text: str) -> str:
+    """A text with the letters and digits its single characters stand for. The number of words stays the same."""
+    if text.isascii():
+        return text
+    find, plain = _single_characters()
+    return find.sub(lambda found: "".join(plain[char] for char in found[0]), text)
+
+
+def indexed_words(words: str) -> str:
+    """What passages_fts is given for a passage's text."""
+    own, end, more = plain_characters(words).partition(PAGE_END)
+    return own + end + _WORD_RUN.sub(lambda word: NEXT_PAGE + word[0], more)
+
+
+_HYPHEN = "[-\u00ad\u2010-\u2015\u2212]"
+_NUMBER_CODE = re.compile(r"(?<![^\W_])(?<!\d[.,])(\d{1,2})\s*\(\s*([^\W\d_])\s*\)")
+_LETTER_CODE = re.compile(rf"(?<![^\W_])([^\W\d_])(?:{_HYPHEN}\s?|\s{_HYPHEN})(\d{{1,4}}[^\W\d_]?)(?![^\W_])(?!,\d{{3}})")
+
+
+def short_codes(text: str) -> set[str]:
+    """The codes of a letter and a number in a text, 8(a) and A-10, which the words alone do not tell from an 8 before an a (_Term in
+    sam-history/server.py, `joins`)."""
+    text = fold(text)
+    return {f"{number}({letter})" for number, letter in _NUMBER_CODE.findall(text)} | {f"{letter}-{number}" for letter, number in _LETTER_CODE.findall(text)}
+
+
+def _symbol_rows(words: str) -> set[str]:
+    """What symbol_words has of a passage's text: its symbol words and short codes. The symbol words of the next page's
+    first words are written as parts of something longer (PART_OF_NUMBER), so that only a search for a longer term reads the passage for them."""
+    own, _, more = words.partition(PAGE_END)
+    return symbol_words(own) | short_codes(own) | {word.removesuffix(PART_OF_NUMBER) + PART_OF_NUMBER for word in symbol_words(more)}
+
+
+def _join_broken(text: str) -> str:
+    """A text with JOINED in words broken at a line's end ("perfor-" and "mance"). Only where the text itself shows that it is one word: it
+    has the whole word elsewhere, never has it with a hyphen inside a line, and has one of the halves nowhere else."""
+    broken = [(one[1].lower(), one[2].lower()) for one in _BROKEN.finditer(text)]
+    if not broken:
+        return text
+    lower = text.lower()
+    words = collections.Counter(_LETTERS.findall(lower))
+    left, right = collections.Counter(half for half, _ in broken), collections.Counter(half for _, half in broken)
+    one_word = {(a, b) for a, b in set(broken) if a not in _OFTEN_HYPHENED and words[a + b] and (words[a] == left[a] or words[b] == right[b]) and f"{a}-{b}" not in lower}
+    return _BROKEN.sub(lambda one: f"{one[1]}{JOINED}{one[2]}" if (one[1].lower(), one[2].lower()) in one_word else one[0], text) if one_word else text
+
+
+def _first_words(text: str, start: int, end: int) -> str:
+    """The first words of a page, whole ones."""
+    if start + NEXT_CHARS < end and _WORD.match(text[start + NEXT_CHARS]):
+        first = re.sub(r"[^\W_]+\Z", "", text[start:start + NEXT_CHARS])
+    else:
+        first = text[start:min(end, start + NEXT_CHARS)]
+    last = 0
+    for _, word in zip(range(NEXT_WORDS), _WORD_RUN.finditer(first)):
+        last = word.end()
+    return first[:last]
+
+
 def _cut(text: str, start: int, end: int) -> int:
     """Where to end a passage that starts at start: at a blank line, a line's end or a space, late in it."""
     limit = start + PASSAGE_CHARS
@@ -214,8 +452,9 @@ def _cut(text: str, start: int, end: int) -> int:
 
 
 def passages_of(text: str) -> Iterator[tuple[int | None, int, int, str]]:
-    """(page, at, own, text) of every passage with a letter or digit in it, without the reader's notes."""
-    text = without_notes(text)
+    """(page, at, own, text) of every passage with a letter or digit in it, without the reader's notes. After what is a page's own, the text
+    of its last passage has the first words of the next page, as far from it as they are."""
+    text = _join_broken(without_notes(text).replace(PAGE_END, " "))
     marks = list(_PAGE.finditer(text))
     notes = _NOTES.search(text, marks[-1].end()) if marks else None
     last = notes.start() if notes else len(text)
@@ -226,7 +465,7 @@ def passages_of(text: str) -> Iterator[tuple[int | None, int, int, str]]:
     text = _NOTES_AFTER.sub(_blank, text)
     ascii_only = text.isascii()
     counted = at = 0
-    for page, start, end in parts:
+    for number, (page, start, end) in enumerate(parts):
         while start < end and text[start] in _SPACE:
             start += 1
         # Of the space at its end, line ends stay; a space there stands for a note.
@@ -242,6 +481,10 @@ def passages_of(text: str) -> Iterator[tuple[int | None, int, int, str]]:
                 # Not half a word: it would be found as one.
                 if stop + OVERLAP_CHARS < end and _WORD.match(text[stop + OVERLAP_CHARS]):
                     more = re.sub(r"[^\W_]+\Z", "", more)
+            elif page is not None and number + 1 < len(parts) and parts[number + 1][0] is not None:
+                _, following, its_end = parts[number + 1]
+                if first := _first_words(text, following, its_end):
+                    more = PAGE_END + " " * (units(text[stop:following]) - 1) + first
             if ascii_only:
                 at = start
             else:
@@ -278,10 +521,12 @@ def _copy(source: Path, target: Path) -> None:
             time.sleep(0.02)
 
 
-def _create(path: Path) -> None:
+def _create(path: Path, after: int = 0) -> None:
+    """An empty index whose texts are numbered from after + 1."""
     with contextlib.closing(connect(path, write=True)) as db:
         db.execute("PRAGMA page_size = 8192")
-        db.executescript(f"BEGIN;{SCHEMA}{SYMBOLS_SCHEMA}INSERT INTO meta VALUES ('schema_version', '{SCHEMA_VERSION}');COMMIT;")
+        db.executescript(f"BEGIN;{SCHEMA}{SYMBOLS_SCHEMA}INSERT INTO meta VALUES ('schema_version', '{SCHEMA_VERSION}');"
+                         f"INSERT INTO sqlite_sequence VALUES ('texts', {after});COMMIT;")
 
 
 def _digest(text: str) -> bytes:
@@ -305,7 +550,14 @@ class _Writer:
         known = self.db.execute("SELECT value FROM meta WHERE key = 'symbols_next'").fetchone()
         self.db.execute("INSERT OR IGNORE INTO symbols_left SELECT id FROM texts WHERE id >= ?", (int(known[0]) if known else 0,))
         self.db.execute("DELETE FROM symbols_left WHERE text NOT IN (SELECT id FROM texts)")
-        self.db.execute("INSERT OR REPLACE INTO meta VALUES ('symbols_next', ?)", (str(self.next_text),))
+        # The same for words_left and words_next, and indexed_words.
+        known = self.db.execute("SELECT value FROM meta WHERE key = 'words_next'").fetchone()
+        self.db.execute("INSERT OR IGNORE INTO words_left SELECT id FROM texts WHERE id >= ?", (int(known[0]) if known else 0,))
+        self.db.execute("DELETE FROM words_left WHERE text NOT IN (SELECT id FROM texts)")
+        self._numbered()
+
+    def _numbered(self) -> None:
+        self.db.execute("INSERT OR REPLACE INTO meta VALUES ('symbols_next', ?), ('words_next', ?)", (str(self.next_text),) * 2)
 
     def text_id(self, text: str) -> int:
         digest = _digest(text)
@@ -319,15 +571,15 @@ class _Writer:
                 raise ValueError(f"a text of {len(text)} characters has too many passages")
             rowid = number * PER_TEXT + count - 1
             self.db.execute("INSERT INTO passages VALUES (?, ?, ?, ?, ?)", (rowid, page, at, own, pack(words)))
-            self.db.execute("INSERT INTO passages_fts (rowid, text) VALUES (?, ?)", (rowid, words))
+            self.db.execute("INSERT INTO passages_fts (rowid, text) VALUES (?, ?)", (rowid, indexed_words(words)))
             self._add_symbols(rowid, words)
         self.db.execute("INSERT INTO texts VALUES (?, ?, ?, ?)", (number, digest, units(text), count))
-        self.db.execute("INSERT OR REPLACE INTO meta VALUES ('symbols_next', ?)", (str(self.next_text),))
+        self._numbered()
         self.texts_added += 1
         return number
 
     def _add_symbols(self, passage: int, words: str) -> None:
-        self.db.executemany("INSERT OR IGNORE INTO symbol_words VALUES (?, ?)", [(word, passage) for word in sorted(symbol_words(words))])
+        self.db.executemany("INSERT OR IGNORE INTO symbol_words VALUES (?, ?)", [(word, passage) for word in sorted(_symbol_rows(words))])
 
     def add_symbols(self, number: int) -> None:
         """The symbol words of a text indexed without them."""
@@ -343,11 +595,14 @@ class _Writer:
 
     def drop(self, number: int) -> None:
         among = (number * PER_TEXT, (number + 1) * PER_TEXT)
-        for passage, words in self.db.execute("SELECT id, text FROM passages_text WHERE id >= ? AND id < ?", among):
-            self.db.executemany("DELETE FROM symbol_words WHERE word = ? AND passage = ?", [(word, passage) for word in symbol_words(words)])
+        # The index has to be told the words it was given.
+        given = (lambda words: words) if self.db.execute("SELECT 1 FROM words_left WHERE text = ?", (number,)).fetchone() else indexed_words
+        for passage, words in self.db.execute("SELECT id, text FROM passages_text WHERE id >= ? AND id < ?", among).fetchall():
+            self.db.executemany("DELETE FROM symbol_words WHERE word = ? AND passage = ?",
+                                [(word, passage) for word in _symbol_rows(words)])
+            self.db.execute("INSERT INTO passages_fts (passages_fts, rowid, text) VALUES ('delete', ?, ?)", (passage, given(words)))
         self.db.execute("DELETE FROM symbols_left WHERE text = ?", (number,))
-        self.db.execute("INSERT INTO passages_fts (passages_fts, rowid, text) "
-                        "SELECT 'delete', id, text FROM passages_text WHERE id >= ? AND id < ?", among)
+        self.db.execute("DELETE FROM words_left WHERE text = ?", (number,))
         self.db.execute("DELETE FROM passages WHERE id >= ? AND id < ?", among)
         self.db.execute("DELETE FROM texts WHERE id = ?", (number,))
         self.texts_removed += 1
@@ -374,8 +629,8 @@ class _Writer:
         before = {row[0] for row in self.db.execute("SELECT DISTINCT text_id FROM notice_files WHERE notice_id = ? AND text_id IS NOT NULL", (notice_id,))}
         rows = []
         for number, file in enumerate(files):
-            text = served_text(file.get("text"))
-            rows.append((notice_id, number, file.get("filename"), file.get("status"), units(text), self.text_id(text) if text else None))
+            text, hidden = shown_text(file.get("text"))
+            rows.append((notice_id, number, file.get("filename"), shown_status(file, text, hidden), units(text), self.text_id(text) if text else None))
         self.db.execute("DELETE FROM notice_files WHERE notice_id = ?", (notice_id,))
         self.db.executemany("INSERT INTO notice_files VALUES (?, ?, ?, ?, ?, ?)", rows)
         if stamp is None:
@@ -466,7 +721,38 @@ def remove(bundles: Path) -> None:
     live = bundles.with_name(f"{NAME}.sqlite")
     _discard(live)
     _discard(bundles.with_name(f"{NAME}.building"))
+    _discard(bundles.with_name(f"{NAME}.renewing"))
     live.with_suffix(".checked").unlink(missing_ok=True)
+
+
+def _index(writer: _Writer, bundles: Path, served: dict[str, tuple[str, str]], changed: list[str], gone: list[str], out_of_time: Callable[[], bool],
+           pause_s: float = 0) -> tuple[int, int]:
+    """Indexes the changed notices and takes out the gone ones, until out_of_time. How many are done, and how many failed."""
+    done = failed = 0
+    with contextlib.closing(sqlite3.connect(f"{bundles.resolve().as_uri()}?mode=ro", uri=True, timeout=30, isolation_level=None)) as source:
+        writer.db.execute("BEGIN")
+        for number, notice in enumerate([*gone, *changed], 1):
+            if out_of_time():
+                break
+            writer.db.execute("SAVEPOINT notice")
+            next_text = writer.next_text
+            try:
+                key, stamp = served.get(notice, (None, None))
+                writer.put(notice, stamp, _bundle(source, key) if key else [])
+                done += 1
+            except (OSError, EOFError, ValueError, zlib.error, AttributeError) as error:  # the bundle, not the index
+                writer.db.execute("ROLLBACK TO notice")
+                writer.next_text = next_text
+                failed += 1
+                print(f"  [WARN] {notice} was not indexed: {type(error).__name__}: {error}", flush=True)
+            writer.db.execute("RELEASE notice")
+            if number % COMMIT_NOTICES == 0:
+                writer.db.execute("COMMIT")
+                time.sleep(pause_s)
+                writer.db.execute("BEGIN")
+        writer.updated()
+        writer.db.execute("COMMIT")
+    return done, failed
 
 
 def update(bundles: Path, *, budget_s: float, stop: Callable[[], bool] = lambda: False) -> str:
@@ -498,31 +784,9 @@ def update(bundles: Path, *, budget_s: float, stop: Callable[[], bool] = lambda:
     changed, gone = _due(building, served)
 
     writer = _Writer(building)
-    done = failed = 0
     try:
-        with contextlib.closing(sqlite3.connect(f"{bundles.resolve().as_uri()}?mode=ro", uri=True, timeout=30, isolation_level=None)) as source:
-            writer.db.execute("BEGIN")
-            for number, notice in enumerate([*gone, *changed], 1):
-                if out_of_time():
-                    break
-                writer.db.execute("SAVEPOINT notice")
-                next_text = writer.next_text
-                try:
-                    key, stamp = served.get(notice, (None, None))
-                    writer.put(notice, stamp, _bundle(source, key) if key else [])
-                    done += 1
-                except (OSError, EOFError, ValueError, zlib.error, AttributeError) as error:  # the bundle, not the index
-                    writer.db.execute("ROLLBACK TO notice")
-                    writer.next_text = next_text
-                    failed += 1
-                    print(f"  [WARN] {notice} was not indexed: {type(error).__name__}: {error}", flush=True)
-                writer.db.execute("RELEASE notice")
-                if number % COMMIT_NOTICES == 0:
-                    writer.db.execute("COMMIT")
-                    writer.db.execute("BEGIN")
-            left = len(changed) + len(gone) - done
-            writer.updated()
-            writer.db.execute("COMMIT")
+        done, failed = _index(writer, bundles, served, changed, gone, out_of_time)
+        left = len(changed) + len(gone) - done
         # Whole but for bundles that cannot be read. An update is served as far as it came: each notice in it is whole.
         ready = serving or left == failed
         if ready:
@@ -664,6 +928,57 @@ def symbols_filled(path: Path) -> bool:
         return known is not None and int(known) > last and not db.execute("SELECT 1 FROM symbols_left LIMIT 1").fetchone()
 
 
+# ---------- the whole index anew ----------
+
+RENEW_GAP = 1_000_000  # between the numbers of the served index's texts and the new one's: a search that began before finds its texts gone
+
+
+def words_left(path: Path) -> int:
+    """How many texts were indexed by code from before indexed_words."""
+    with contextlib.closing(connect(path)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name = 'words_left'").fetchone():
+            return db.execute("SELECT count(*) FROM texts").fetchone()[0]
+        known = int(dict(db.execute("SELECT key, value FROM meta")).get("words_next", 0))
+        return db.execute("SELECT count(*) FROM texts WHERE id >= ? OR id IN (SELECT text FROM words_left)", (known,)).fetchone()[0]
+
+
+def renew(bundles: Path, *, budget_s: float, stop: Callable[[], bool] = lambda: False) -> tuple[str, int]:
+    """Builds an index anew beside the served one, which stays as it is, and is kept in step by the job, until every notice is in the new one;
+    that then takes its place. When the time is up or stop() says so, the next call goes on from there. Not while the job runs. Returns a line
+    for the journal and how many notices are left."""
+    began = time.monotonic()
+    live, renewing = bundles.with_name(f"{NAME}.sqlite"), bundles.with_name(f"{NAME}.renewing")
+    if not bundles.exists() or not _is_current(live):
+        raise OSError("there is no served index")
+    if not words_left(live):
+        _discard(renewing)
+        return "every text is indexed as it should be", 0
+    if not _is_current(renewing):
+        _check_room(bundles, live.stat().st_size)
+        _discard(renewing)
+        with contextlib.closing(connect(live)) as db:
+            last = db.execute("SELECT max(seq) FROM sqlite_sequence WHERE name = 'texts'").fetchone()[0] or 0
+        _create(renewing, last + RENEW_GAP)
+    else:
+        _check_room(bundles, 0)
+    served = _served(bundles)
+    changed, gone = _due(renewing, served)
+    writer = _Writer(renewing)
+    try:
+        done, failed = _index(writer, bundles, served, changed, gone, lambda: time.monotonic() - began > budget_s or stop(), REINDEX_PAUSE_SECONDS)
+        left = len(changed) + len(gone) - done
+        ready = left == failed  # as for a first build
+        if ready:
+            writer.finish()
+    finally:
+        writer.db.close()
+    if ready:
+        _serve(renewing, live)
+        bundles.with_name(f"{NAME}.checked").touch()
+    return (f"{done} notices indexed anew, {failed} failed, {left} left of {len(served)}, {(live if ready else renewing).stat().st_size / 1e6:.0f} MB, "
+            f"{'the new index is served' if ready else 'the old index is still served'}, {time.monotonic() - began:.0f} s"), 0 if ready else left
+
+
 def _loads_running() -> list[str]:
     listed = subprocess.run(["systemctl", "list-units", "--no-legend", "--plain", "--no-pager", "--state=active,activating,deactivating,reloading", *LOADS],
                             capture_output=True, text=True, timeout=20, check=True)
@@ -671,7 +986,7 @@ def _loads_running() -> list[str]:
 
 
 def _by_hand(work: Callable[..., tuple[str, int]], bundles: Path, lock_path: Path) -> int:
-    """All of reindex_notes or fill_symbols, in rounds of REINDEX_BUDGET_SECONDS. Refuses to begin while a load runs; one that begins meanwhile is waited for."""
+    """All of reindex_notes, fill_symbols or renew, in rounds of REINDEX_BUDGET_SECONDS. Refuses to begin while a load runs; one that begins meanwhile is waited for."""
     if hasattr(os, "sched_setaffinity"):
         os.sched_setaffinity(0, SMALL_CORES)
     os.nice(10)
@@ -714,8 +1029,10 @@ def main(args: list[str] | None = None) -> int:
     what.add_argument("--reindex-notes", action="store_true", help="index those with notes again. Can be stopped and started again. Exit 0: all done, 3: not started or not finished")
     what.add_argument("--check-symbols", action="store_true", help="say how many texts' symbol words are still to be added; writes nothing. Exit 0: none, 3: some")
     what.add_argument("--fill-symbols", action="store_true", help="add them. Can be stopped and started again. Exit 0: all done, 3: not started or not finished")
+    what.add_argument("--check-words", action="store_true", help="say how many texts were indexed by older code; writes nothing. Exit 0: none, 3: some")
+    what.add_argument("--renew", action="store_true", help="build the whole index anew, for them and for the two above. Can be stopped and started again. Exit 0: done, 3: not started or not finished")
     parser.add_argument("bundles", type=Path, help="the served bundles, with the index beside them (SERVING_DB in sam-attachments/sync.py)")
-    parser.add_argument("lock", type=Path, nargs="?", help="the attachments job's sync.lock; --reindex-notes and --fill-symbols need it")
+    parser.add_argument("lock", type=Path, nargs="?", help="the attachments job's sync.lock; --reindex-notes, --fill-symbols and --renew need it")
     asked = parser.parse_args(args)
     live = asked.bundles.with_name(f"{NAME}.sqlite")
     if not asked.bundles.is_file() or not live.is_file():
@@ -728,9 +1045,14 @@ def main(args: list[str] | None = None) -> int:
         filled = symbols_filled(live)
         print(f"{len(symbols_left(live))} texts left to fill; searches {'use' if filled else 'do not use'} the table")
         return 0 if filled else 3
+    if asked.check_words:
+        left = words_left(live)
+        print(f"{left} texts indexed by older code")
+        return 3 if left else 0
+    name, work = ("--renew", renew) if asked.renew else ("--fill-symbols", fill_symbols) if asked.fill_symbols else ("--reindex-notes", reindex_notes)
     if asked.lock is None or not asked.lock.is_file():
-        parser.error(f"{'--fill-symbols' if asked.fill_symbols else '--reindex-notes'} needs the job's sync.lock")
-    return _by_hand(fill_symbols if asked.fill_symbols else reindex_notes, asked.bundles, asked.lock)
+        parser.error(f"{name} needs the job's sync.lock")
+    return _by_hand(work, asked.bundles, asked.lock)
 
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@ import ctypes
 import errno
 import functools
 import hashlib
+import itertools
 import json
 import mmap
 import os
@@ -247,6 +248,21 @@ def _get_connection(notices: bool = False) -> sqlite3.Connection:
 MATCH_OPEN, MATCH_CLOSE = "[1102tools:<]", "[1102tools:>]"  # MARKS in deploy/sam-gov/src/attachment-search.ts
 
 
+PAGE_END, NEXT_PAGE, JOINED = "\x1d", "\ue000", "\u0331\u0330"  # as in sam_attachments_index.py
+
+
+def _as_written(rows: list[dict[str, Any]], *, own: bool) -> None:
+    """Puts back the hyphen and line end that JOINED stands for in the index's texts. With own, texts and snippets end where their page does:
+    not when a phrase was looked for that may end on the next page."""
+    for row in rows:
+        for name, value in row.items():
+            if isinstance(value, str):
+                if own and PAGE_END in value:
+                    value = row[name] = value.partition(PAGE_END)[0]
+                if not value.isascii() and JOINED in value:
+                    row[name] = value.replace(JOINED, "-\n")
+
+
 def _unpack(packed: bytes) -> str:
     """A passage's text (pack in sam_attachments_index.py)."""
     return zlib.decompress(packed).decode("utf-8")
@@ -285,6 +301,7 @@ def _wording(marked: str) -> str:
     are fewer). Words are letters only, without case, so numbers, dates and punctuation make no difference."""
     before, _, rest = marked.partition(MATCH_OPEN)
     after = rest.partition(MATCH_CLOSE)[2].replace(MATCH_OPEN, "").replace(MATCH_CLOSE, "")
+    after = after.partition(PAGE_END)[0]  # not into the next page
     aside = _UNTICKED.search(before[-UNTICKED_CHARS:]) or _ADDRESS_BEFORE.search(before[-2:]) or _ADDRESS_AFTER.match(after)
     left, right = _LETTERS.findall(before.lower()), _LETTERS.findall(after.lower())
     runs = [["b", *left[-WORDS_EACH_SIDE:], "#", *right[:WORDS_EACH_SIDE]]]
@@ -302,7 +319,12 @@ def _wording(marked: str) -> str:
 # word there, and these functions read which of them have it as typed. Each takes a list of terms (`how` in
 # deploy/sam-gov/src/attachment-search.ts): their words, each with its other spellings, and what is between, before and after them,
 # where a space stands for anything that is no letter or digit.
+# Two more keys: `joins`, in place of the gaps, has "(", ")" and "-" where a short code has to have them (8(a), A-10), and with `number` a
+# number is a whole one, as it is with a symbol: 675,008.12 is not in 2,675,008.12.
 _WORD_CHAR, _OTHER_CHAR = r"[^\W_]", r"[\W_]"
+_HYPHEN = "[-\u00ad\u2010-\u2015\u2212]"
+_LIGATURE = re.compile("ff[il]?|f[il]")
+_LIGATURES = {"ff": "(?:ff|\ufb00)", "fi": "(?:fi|\ufb01)", "fl": "(?:fl|\ufb02)", "ffi": "(?:ffi|\ufb03|\ufb00i|f\ufb01)", "ffl": "(?:ffl|\ufb04|\ufb00l|f\ufb02)"}
 _ACCENTED = re.compile("[\u00aa\u00ba\u00c0-\u02af\u0386-\u04ff\u1e00-\u1fff]")
 _ACCENTED_BYTES = [b"\xc2\xaa", b"\xc2\xba", *(bytes([lead]) for lead in (*range(0xC3, 0xCB), *range(0xCE, 0xD4), 0xE1))]  # how they begin in UTF-8
 
@@ -329,6 +351,12 @@ def _between(gap: str) -> str:
             out += rf"\s*&{{{many}}}\s*"
         elif mark == ".":  # .NET, and not example.net or ASP.NET
             out += r"(?<![^\W_])(?<!\.)\."
+        elif mark == "(":  # 8(a) and 8 (a)
+            out += r"\s*\(\s*"
+        elif mark == ")":
+            out += r"\s*\)"
+        elif mark == "-":  # A-10, also at a line's end and with the other hyphens and dashes
+            out += rf"(?:{_HYPHEN}\s?|\s{_HYPHEN})"
         else:  # C+ is not in C++
             one = re.escape(mark)
             out += f"(?<!{one}){one}{{{many}}}(?!{one})"
@@ -338,19 +366,25 @@ def _between(gap: str) -> str:
 SYMBOL_WORD_CHARS, SYMBOL_RUN, PART_OF_NUMBER = 40, 8, " "  # as in sam_attachments_index.py
 
 
+def _spelled(word: str) -> str:
+    """A pattern for a word, also with \ufb01 and the like in it."""
+    return _LIGATURE.sub(lambda found: _LIGATURES[found[0]], re.escape(word))
+
+
 def _signs(run: str) -> str:
     return run[:1] if run[:1] == "&" else run[:SYMBOL_RUN]
 
 
 class _Term:
     def __init__(self, how: dict[str, Any]) -> None:
-        words, gaps = [[_fold(word) for word in forms] for forms in how["words"]], how["gaps"]
+        words, gaps = [[_fold(word) for word in forms] for forms in how["words"]], how.get("joins") or how["gaps"]
         first, last = gaps[0], gaps[-1]
-        symbols = any(gap.strip() for gap in gaps)
+        joins = bool(how.get("joins"))
+        symbols = any(gap.strip() for gap in gaps) or bool(how.get("number"))
         # With a symbol, a number is a whole one: 50% is not in 0.50%, nor $5,000 in $5,000,000.
         find = _between(first) if first else f"(?<!{_WORD_CHAR})" + (r"(?<!\d[.,])" if symbols and words[0][0][0].isdigit() else "")
         for place, forms in enumerate(words):
-            find += f"(?:{'|'.join(re.escape(form) for form in sorted(forms, key=len, reverse=True))})"
+            find += f"(?:{'|'.join(_spelled(form) for form in sorted(forms, key=len, reverse=True))})"
             if place + 1 < len(words):
                 find += _between(gaps[place + 1]) if gaps[place + 1].strip() else f"{_OTHER_CHAR}+"
         if last:
@@ -360,15 +394,18 @@ class _Term:
         self.find = re.compile(find)
         # What a text with the term has for certain, to pass over most texts at little cost: its longest run of symbols, and a word
         # with the symbols that touch it.
-        self.mark = max((run[0] for gap in gaps for run in re.finditer(r"([^ ])\1*", gap)), key=len, default="").encode()
-        touching = lambda gap: "" if "&" in gap else gap
-        whole = [touching(gaps[i].rpartition(" ")[2]) + forms[0] + touching(gaps[i + 1].partition(" ")[0]) for i, forms in enumerate(words) if len(forms) == 1]
+        self.mark = b"" if joins else max((run[0] for gap in gaps for run in re.finditer(r"([^ ])\1*", gap)), key=len, default="").encode()
+        touching = lambda gap: "" if joins or "&" in gap else gap
+        written = [len(forms) == 1 and not _LIGATURE.search(forms[0]) for forms in words]  # in one way only
+        whole = [touching(gaps[i].rpartition(" ")[2]) + forms[0] + touching(gaps[i + 1].partition(" ")[0]) for i, forms in enumerate(words) if written[i]]
         self.piece = max(whole, key=lambda piece: (any(not char.isalnum() for char in piece), len(piece)), default="")
 
         # Where a match can begin is found much faster by plain text than by `find`: at what a term begins with, or, for R&D, before a sign.
-        self.begins = whole[0] if whole and len(words[0]) == 1 and "&" not in first else ""
-        self.sign = gaps[1][0] if len(words[0]) == 1 and gaps[1].startswith("&") and "&" not in first else ""
-        self.key = self._key(words, gaps, bool(how.get("star")))
+        self.begins = whole[0] if written[0] and "&" not in first else ""
+        self.sign = gaps[1][0] if written[0] and gaps[1].startswith("&") and "&" not in first else ""
+        # Such a code is in the table as a whole.
+        code = words[0][0] + ("(" + words[1][0] + ")" if "(" in gaps[1] else "-" + words[1][0]) if joins else ""
+        self.joins, self.key = joins, (code, code, True) if joins else self._key(words, gaps, bool(how.get("star")))
 
     @staticmethod
     def _key(words: list[list[str]], gaps: list[str], star: bool) -> tuple[str, str, bool] | None:
@@ -392,7 +429,12 @@ class _Term:
         return self.mark in raw and (self.piece.encode() in raw.lower() or (not raw.isascii() and any(lead in raw for lead in _ACCENTED_BYTES)))
 
     def spans(self, folded: str) -> list[tuple[int, int]]:
-        return list(self._spans(folded))
+        return list(self._own_spans(folded))
+
+    def _own_spans(self, folded: str) -> Iterator[tuple[int, int]]:
+        """Without those that start in the next page's first words."""
+        end = folded.find(PAGE_END)
+        return self._spans(folded) if end < 0 else itertools.takewhile(lambda span: span[0] < end, self._spans(folded))
 
     def _spans(self, folded: str) -> Iterator[tuple[int, int]]:
         if self.piece not in folded:
@@ -413,7 +455,7 @@ class _Term:
             at = folded.find(self.sign or self.begins, at + 1)
 
     def is_in(self, folded: str) -> bool:
-        return next(self._spans(folded), None) is not None
+        return next(self._own_spans(folded), None) is not None
 
 
 @functools.lru_cache(maxsize=256)
@@ -431,11 +473,11 @@ _Seen = dict[tuple[_Term, bytes], list[tuple[int, int]]]
 SEEN_MOST = 20_000
 
 
-def _symbol_keys(wanted: str, unwanted: str) -> str | None:
+def _symbol_keys(wanted: str, unwanted: str, codes: bool = True) -> str | None:
     """The ranges of symbol_words to read for some terms, as JSON: from, to, the term's bit in exact_words, and whether every passage
-    there has the term. Null when the table does not cover one of them."""
+    there has the term. Null when the table does not cover one of them; without `codes` it has no short codes yet."""
     keys = [(term.key, bit) for bit, term in _bits(wanted, unwanted)]
-    if any(key is None for key, _ in keys):
+    if any(key is None for key, _ in keys) or not codes and any(term.joins for _, term in _bits(wanted, unwanted)):
         return None
     # A number in a longer term may be stored as part of one.
     return json.dumps([[*ends, bit, int(whole)] for (first, last, whole), bit in keys
@@ -456,6 +498,15 @@ def _symbols_filled(conn: sqlite3.Connection) -> bool:
     known = conn.execute("SELECT value FROM main.meta WHERE key = 'symbols_next'").fetchone()
     last = conn.execute("SELECT max(seq) FROM main.sqlite_sequence WHERE name = 'texts'").fetchone()[0] or 0
     return bool(known) and int(known[0]) > last and not conn.execute("SELECT 1 FROM main.symbols_left LIMIT 1").fetchone()
+
+
+def _words_filled(conn: sqlite3.Connection) -> bool:
+    """Whether every text of the index was indexed by code that knows indexed_words and short_codes (words_left in sam_attachments_index.py)."""
+    if not conn.execute("SELECT 1 FROM main.sqlite_master WHERE name = 'words_left'").fetchone():
+        return False
+    known = conn.execute("SELECT value FROM main.meta WHERE key = 'words_next'").fetchone()
+    last = conn.execute("SELECT max(seq) FROM main.sqlite_sequence WHERE name = 'texts'").fetchone()[0] or 0
+    return bool(known) and int(known[0]) > last and not conn.execute("SELECT 1 FROM main.words_left LIMIT 1").fetchone()
 
 
 def _exact_words(packed: bytes, wanted: str, unwanted: str, seen: _Seen | None = None) -> int:
@@ -576,6 +627,108 @@ def _exact_snippet(packed: bytes, hows: str, opened: str, closed: str, cut: str,
     return "".join([*out, text[at:stop], cut if stop < len(text) else ""])
 
 
+# ---------- what else to look for ----------
+# The words of a query (attachmentTerms in deploy/sam-gov/src/attachment-search.ts) in the other ways the index can have them.
+_QUOTED = re.compile(r'"([^"]*)"(\*?)')
+_QUERY = re.compile(r'(?:"[^"]*"\*?|NEAR\(|, \d+\)|[() ]|AND|OR)+')
+_NEAR = re.compile(r'NEAR\((?:"[^"]*"\*?|[^)"])*\)')
+_FRACTIONS = {unicodedata.normalize("NFKC", char).replace("\u2044", " "): char for char in map(chr, (*range(0xBC, 0xBF), *range(0x2150, 0x215F)))}
+_FRACTION = re.compile(f"[{''.join(_FRACTIONS.values())}]")
+_FRACTION_WORDS = re.compile(rf"(?<![^ ])(\d+ )?({'|'.join(_FRACTIONS)})(?![^ ])")
+NEXT_WORDS = 16  # as in sam_attachments_index.py
+COMMON_PAGES = 1_000
+
+
+@functools.lru_cache(maxsize=None)
+def _single_characters() -> tuple[re.Pattern[str], dict[str, str]]:
+    """As in sam_attachments_index.py."""
+    plain, digits = {}, {}
+    for code in (*range(0xA0, 0x3400), *range(0xF900, 0x10000), *range(0x1D400, 0x1D800)):
+        char = chr(code)
+        kind, to = unicodedata.decomposition(char).partition(" ")[0], unicodedata.normalize("NFKC", char)
+        if not kind.startswith("<") or not char.isalnum() or not to.isalnum() or char in "\u00aa\u00ba":
+            continue
+        if not to.isdigit():
+            plain[char] = to
+        elif kind in ("<super>", "<sub>"):
+            digits[char] = to
+        elif unicodedata.category(char) == "Nd":
+            plain[char] = to
+    small = "".join(digits)
+    return re.compile(f"[{''.join(plain)}]|(?<=[^\\W\\d_{small}])[{small}]+"), {**plain, **digits}
+
+
+def _plain_characters(text: str) -> str:
+    if text.isascii():
+        return text
+    find, plain = _single_characters()
+    return find.sub(lambda found: "".join(plain[char] for char in found[0]), text)
+
+
+def _other_forms(words: str, star: str) -> list[str]:
+    """A phrase in the other spellings of its characters: speci\ufb01c as specific, and 1 2 as \u00bd (3 1 2 also as 3\u00bd) or the other way round."""
+    forms = [_plain_characters(words)]
+    if _FRACTION.search(words):
+        names = {char: name for name, char in _FRACTIONS.items()}
+        forms.append(" ".join(_FRACTION.sub(lambda found: f" {names[found[0]]} ", words).split()))
+    if not star and _FRACTION_WORDS.search(words):
+        forms += [_FRACTION_WORDS.sub(lambda found: (found[1] or "").replace(" ", between) + _FRACTIONS[found[2]], words) for between in (" ", "")]
+    return [form for form in dict.fromkeys(forms) if form != words]
+
+
+def _over_page_ends(words: str) -> list[str]:
+    """A phrase as the index has it where it starts on one page and ends on the next: after its first word, its first two..."""
+    each = words.split()
+    return [" ".join([*each[:cut], *(NEXT_PAGE + word for word in each[cut:])]) for cut in range(max(1, len(each) - NEXT_WORDS), len(each))]
+
+
+def _widened(conn: sqlite3.Connection, statements: list[tuple[str, list[Any]]]) -> tuple[list[tuple[str, list[Any]]], bool]:
+    """The statements with each phrase of their queries also in its other forms, but only those that some attachment has: nearly every query
+    stays as it is. And whether one of those forms goes over a page's end. In a search across notices, a phrase on more than COMMON_PAGES
+    pages is not looked for over page ends: that found no other notice for any of 25 common phrases (December 2026),
+    but makes the search slower and changes its order."""
+    known: dict[str, str] = {}
+    ranked = any("bm25(" in sql or "exact_rank(" in sql for sql, _ in statements)
+
+    def has(match: str, pages: int = 1) -> bool:
+        return conn.execute("SELECT count(*) FROM (SELECT 1 FROM passages_fts WHERE passages_fts MATCH ? LIMIT ?)", (match, pages)).fetchone()[0] >= pages
+
+    def phrase(found: re.Match[str]) -> str:
+        whole, words, star = found[0], found[1], found[2]
+        if whole not in known:
+            spelled = [words, *_other_forms(words, star)]
+            held = [match for form in spelled[1:] if has(match := f'"{form}"{star}')]
+            if " " in words.strip() and not (ranked and has(whole, COMMON_PAGES)):
+                held += [match for form in spelled for over in _over_page_ends(form) if has(match := f'"{over}"{star}')]
+            known[whole] = f"({' OR '.join([whole, *held])})" if held else whole
+        return known[whole]
+
+    def query(text: str) -> str:
+        # NEAR takes phrases only.
+        out, at = "", 0
+        for near in _NEAR.finditer(text):
+            out += _QUOTED.sub(phrase, text[at:near.start()]) + _plain_characters(near[0])
+            at = near.end()
+        return out + _QUOTED.sub(phrase, text[at:])
+
+    def param(value: Any) -> Any:
+        if not isinstance(value, str) or '"' not in value:
+            return value
+        if _QUERY.fullmatch(value):
+            return query(value)
+        if value.startswith("["):  # a list of queries, or of lists that begin with one
+            try:
+                items = json.loads(value)
+            except ValueError:
+                return value
+            is_query = lambda item: isinstance(item, str) and '"' in item and _QUERY.fullmatch(item)
+            if isinstance(items, list) and any(is_query(item[0] if isinstance(item, list) and item else item) for item in items):
+                return json.dumps([query(item) if is_query(item) else [query(item[0]), *item[1:]] if isinstance(item, list) and item and is_query(item[0]) else item for item in items])
+        return value
+
+    widened = [(sql, [param(value) for value in params] if " MATCH " in sql else params) for sql, params in statements]
+    return widened, any(NEXT_PAGE in query for query in known.values())
+
 
 def _index_connection() -> sqlite3.Connection:
     """A connection to the attachment index with the notices (and the archive) attached. A new one for each request: the
@@ -592,12 +745,12 @@ def _index_connection() -> sqlite3.Connection:
         conn.execute(f"PRAGMA cache_size = {CACHE_SIZE_KIB}")
         if MMAP_SIZE_BYTES > 0:
             conn.execute(f"PRAGMA mmap_size = {MMAP_SIZE_BYTES}")
-        filled = _symbols_filled(conn)  # after temp_store, which drops every temporary table
+        filled, codes = _symbols_filled(conn), _words_filled(conn)  # after temp_store, which drops every temporary table
         conn.execute("PRAGMA query_only = ON")
         conn.create_function("unpack", 1, _unpack, deterministic=True)
         conn.create_function("match_spans", 2, _match_spans, deterministic=True)
         conn.create_function("wording", 1, _wording, deterministic=True)
-        conn.create_function("symbol_keys", 2, lambda wanted, unwanted: _symbol_keys(wanted, unwanted) if filled else None)
+        conn.create_function("symbol_keys", 2, lambda wanted, unwanted: _symbol_keys(wanted, unwanted, codes) if filled else None)
         seen: _Seen = {}
         for name, takes, function in (("exact_words", 3, functools.partial(_exact_words, seen=seen)), ("exact_text", 2, _exact_text),
                                       ("exact_spans", 3, _exact_spans), ("exact_rank", 3, functools.partial(_exact_rank, seen=seen)),
@@ -963,7 +1116,11 @@ def _validate_statement(item: Any) -> tuple[str, list[Any]]:
 
 def _run_index_sync(statements: list[tuple[str, list[Any]]], is_batch: bool) -> list[dict[str, Any]]:
     with contextlib.closing(_index_connection()) as conn:
-        return _run_on(conn, statements, is_batch, INDEX_TIMEOUT_SECONDS)
+        widened, over = _widened(conn, statements)
+        outputs = _run_on(conn, widened, is_batch, INDEX_TIMEOUT_SECONDS)
+    for (sql, _), output in zip(statements, outputs):
+        _as_written(output["results"], own=not over and " MATCH " in sql)
+    return outputs
 
 
 def _run_statements_sync(statements: list[tuple[str, list[Any]]], is_batch: bool, notices: bool = False) -> list[dict[str, Any]]:
