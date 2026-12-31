@@ -1,14 +1,14 @@
 [
   {
     "name": "search_opportunities",
-    "description": "Search SAM.gov contract opportunity notices: solicitations, combined synopses, presolicitations, sources sought, special notices, award notices, and justifications.\n\nAll filters combine. Keyword search covers titles and full descriptions. By default, searches active notices only, shows only the latest version of each amended notice, and leaves out notices whose response deadline has passed as well as undated notices posted over a year ago (award notices and justifications are always kept). Set include_past_deadlines to true to include other active past-deadline or older undated notices, or set include_archived to true to search across both active notices and archived notices from the rolling 6-year history window (useful for prior solicitations, past sole-source J&As, award notices, and market research). Results are sorted by soonest deadline, newest posted date, or keyword relevance, up to 100 notices per call with the total match count; use offset to page. Use get_opportunity for a notice's full description, contacts, related notices, change history, and extracted attachment text.\n\nData comes from SAM.gov's public daily and archived files, not live SAM.gov. Keyword search covers notice titles and descriptions; use get_opportunity to read extracted text from active SAM.gov attachments in a rolling 90-day window.",
+    "description": "Search SAM.gov contract opportunity notices: solicitations, combined synopses, presolicitations, sources sought, special notices, award notices, and justifications.\n\nAll filters combine. Keyword search covers titles and full descriptions. By default, searches active notices only, shows only the latest version of each amended notice, and leaves out notices whose response deadline has passed as well as undated notices posted over a year ago (award notices and justifications are kept until their archive date). Set include_past_deadlines to true to include other active past-deadline or older undated notices, or set include_archived to true to search across both active notices and archived notices from the rolling 6-year history window (useful for prior solicitations, past sole-source J&As, award notices, and market research). Results are sorted by soonest deadline, newest posted date, or keyword relevance, up to 100 notices per call with the total match count; use offset to page. Use get_opportunity for a notice's full description, contacts, related notices, change history, and extracted attachment text.\n\nData comes from SAM.gov's public daily and archived files, not live SAM.gov. Keyword search covers notice titles and descriptions; use get_opportunity to read extracted text from active SAM.gov attachments in a rolling 90-day window.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "keywords": {
           "type": "string",
           "maxLength": 300,
-          "description": "Words that must all appear in the title or full description. Put exact phrases in double quotes, e.g. zero trust \"cloud migration\". Word endings are matched loosely (bridge matches bridges)."
+          "description": "Words that must all appear in the title or full description. Put exact phrases in double quotes, e.g. zero trust \"cloud migration\". Word endings are matched loosely (bridge matches bridges). Put a minus or NOT before a word or quoted phrase to leave it out, e.g. cybersecurity -hardware."
         },
         "notice_types": {
           "type": "array",
@@ -118,7 +118,7 @@
         "include_past_deadlines": {
           "type": "boolean",
           "default": false,
-          "description": "Include notices whose response deadline has already passed and undated active notices posted over a year ago. SAM.gov keeps some notices active indefinitely after closing or without an archive date; by default they are left out. Award notices and justifications are always included, even when they list a past deadline, and so are undated notices posted within the past year."
+          "description": "Include notices whose response deadline has already passed and undated active notices posted over a year ago. SAM.gov keeps some notices active indefinitely after closing or without an archive date; by default they are left out. Award notices and justifications are included until their archive date, even when they list a past deadline, and so are undated notices posted within the past year."
         },
         "include_earlier_versions": {
           "type": "boolean",
@@ -232,6 +232,47 @@
     }
   },
   {
+    "name": "search_attachments",
+    "description": "Search the text of the files attached to one SAM.gov notice: solicitations, statements of work, instructions, forms and other documents. Use it for details that titles and descriptions leave out, e.g. site visits, period of performance, liquidated damages or insurance requirements.\n\nTo check a notice's attachments for several words at once, pass its notice_id or solicitation_number: the answer gives the passages in each attachment that have any of them, with the page or sheet where the file has them, and says which words were not found. To read on, call get_opportunity with the notice_id, the attachment's attachment_index, and attachment_offset set to the passage's match_offset.\n\nOnly attachment text is searched, and many notices have none; use search_opportunities for titles and descriptions. Attachments are read for active notices in a rolling 90-day window.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "keywords": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Words to look for; each word or phrase is looked for separately. Put phrases in double quotes, e.g. \"period of performance\". A word also finds its plural or singular but no other endings; for all of them end it with *, e.g. subcontract*. Put a minus or NOT before a word or quoted phrase to leave out passages that have it, e.g. travel -lodging."
+        },
+        "notice_id": {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F]{32}$",
+          "description": "Search this notice's attachments: its 32-character SAM.gov notice ID, from search_opportunities or an earlier answer."
+        },
+        "solicitation_number": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "Search this notice's attachments: its solicitation number, matched with or without its dashes. Used when notice_id is not given."
+        },
+        "max_passages": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 20,
+          "description": "Most passages to return from each attachment. Default 20."
+        }
+      },
+      "required": [
+        "keywords"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Search Notice Attachments",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "summarize_opportunities",
     "description": "Count SAM.gov notices grouped by agency, sub-tier, office, NAICS, PSC, set-aside, notice type, place-of-performance state, contracting office state, or posted month. Accepts the same filters as search_opportunities, e.g. counts of open solicitations under one NAICS by set-aside, or set include_archived to true to count across both active notices and the rolling 6-year archive (e.g. which agencies posted the most sources sought notices or sole-source justifications over the past year or the rolling 6-year window, which starts 6 years before today, so the oldest fiscal year in it is only partly covered).",
     "inputSchema": {
@@ -256,7 +297,7 @@
         "keywords": {
           "type": "string",
           "maxLength": 300,
-          "description": "Words that must all appear in the title or full description. Put exact phrases in double quotes, e.g. zero trust \"cloud migration\". Word endings are matched loosely (bridge matches bridges)."
+          "description": "Words that must all appear in the title or full description. Put exact phrases in double quotes, e.g. zero trust \"cloud migration\". Word endings are matched loosely (bridge matches bridges). Put a minus or NOT before a word or quoted phrase to leave it out, e.g. cybersecurity -hardware."
         },
         "notice_types": {
           "type": "array",
@@ -366,7 +407,7 @@
         "include_past_deadlines": {
           "type": "boolean",
           "default": false,
-          "description": "Include notices whose response deadline has already passed and undated active notices posted over a year ago. SAM.gov keeps some notices active indefinitely after closing or without an archive date; by default they are left out. Award notices and justifications are always included, even when they list a past deadline, and so are undated notices posted within the past year."
+          "description": "Include notices whose response deadline has already passed and undated active notices posted over a year ago. SAM.gov keeps some notices active indefinitely after closing or without an archive date; by default they are left out. Award notices and justifications are included until their archive date, even when they list a past deadline, and so are undated notices posted within the past year."
         },
         "include_earlier_versions": {
           "type": "boolean",

@@ -566,6 +566,37 @@ export function buildAttachmentManifest(bundle: RawAttachmentBundle, fallbackNot
   };
 }
 
+// What the text itself says of a whole file, a page or a sheet (attachment_reader.py). Someone reading the text sees it there;
+// someone shown only a passage does not.
+const WHOLE_FILE_SAYS = /^(?:\[This form has checkboxes\. [^\n]*\]|\[This file is a marked-up copy\. [^\n]*\]|\[Old Word format \(\.doc\): [^\n]*\])$/gm;
+const SECTION_SAYS = /^(?:\[This page was read from an image\. [^\n]*\]|\[Struck-out wording on this page [^\n]*\]|\[This sheet is hidden in the file\.\]|\[Blank cells of this sheet [^\n]*\])$/gm;
+const SECTION = /^(?:---\s*Page\s+\d+\s*---[ \t]*|=== (?:Sheet: (.*)|Slide (\d+)|Notes (\d+)) ===)$/gm;
+
+export interface PassagePlace {
+  sheet?: string;
+  slide?: number;
+  /** What the page or sheet says of its own text. */
+  notes?: string[];
+}
+/** For passages of one file: its notes, and the sheet or slide each is on with what that says of itself. `places`: where each
+ *  passage's first match is in the text. */
+export function attachmentPassageContext(bundle: RawAttachmentBundle, index: number, places: number[]): {notes: string[]; places: PassagePlace[]} {
+  const {text, notes} = getCleanedFile(bundle, index, bundle.files?.[index]?.text);
+  const sections = [...text.matchAll(SECTION)];
+  const said = new Map<number, string[]>();
+  return {
+    notes: [...new Set([...notes, ...text.match(WHOLE_FILE_SAYS) ?? []])],
+    places: places.map(at => {
+      const i = sections.filter(section => section.index <= at).length - 1;
+      if (i < 0) return {};
+      const [, sheet, slide, slideNotes] = sections[i];
+      if (!said.has(i)) said.set(i, [...new Set(text.slice(sections[i].index, sections[i + 1]?.index).match(SECTION_SAYS) ?? [])]);
+      const says = said.get(i)!;
+      return {...(sheet === undefined ? {} : {sheet: sheet.trim()}), ...(slide ?? slideNotes ? {slide: Number(slide ?? slideNotes)} : {}), ...(says.length ? {notes: says} : {})};
+    }),
+  };
+}
+
 /** Resolves a single file by 0-based index or filename (exact, then case-insensitive). */
 export function findAttachmentFile(
   bundle: RawAttachmentBundle,

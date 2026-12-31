@@ -99,7 +99,7 @@ test("relevance paging breaks equal scores and dates by notice ID", async () => 
 });
 
 test("tool list contains the hosted tools, all read-only", () => {
-  assert.deepEqual(TOOLS.map(t => t.name), ["search_opportunities", "get_opportunity", "summarize_opportunities", "get_data_status", "search_entities", "search_exclusions"]);
+  assert.deepEqual(TOOLS.map(t => t.name), ["search_opportunities", "get_opportunity", "search_attachments", "summarize_opportunities", "get_data_status", "search_entities", "search_exclusions"]);
   for (const tool of TOOLS) assert.equal(tool.annotations.readOnlyHint, true);
 });
 
@@ -134,7 +134,7 @@ test("award notices and justifications are never dropped by the past-deadline fi
   const byAgency = await summarizeOpportunities(awards, {group_by: "agency", notice_types: ["Award Notice"]}, NOW);
   assert.deepEqual(byAgency.groups, [{value: "DEPT OF DEFENSE", count: 1}, {value: "GENERAL SERVICES ADMINISTRATION", count: 1}]);
   const description = (TOOLS[0].inputSchema.properties as any).include_past_deadlines.description;
-  assert.match(description, /Award notices and justifications are always included/);
+  assert.match(description, /Award notices and justifications are included until their archive date, even when they list a past deadline/);
 });
 
 test("undated non-award notices older than 365 days are excluded by default", async () => {

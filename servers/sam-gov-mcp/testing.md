@@ -5,7 +5,7 @@
 ## What is tested
 
 - **Local 20-tool package (`servers/sam-gov-mcp/`):** All 20 tools called through the MCP pipeline (`mcp.call_tool`), covering input checks (UEI, CAGE, NAICS, PSC, set-aside, business/SBA codes, date formats and spans, page limits), SAM.gov API quirks (`exclusionName`, `offset` page indexing, 400,000-record Contract Awards ceiling, HTTP 200 error bodies), reps & certs, SBA certification exit dates, credential redaction, and shared pacing.
-- **Hosted 6-tool Worker & Explorer (`deploy/sam-gov/`):** Opportunity search and summaries, the 6-year archive, attachment text, entity and exclusion search (close-name suggestions, SBA lapsed status, 1,000-record cap), answer caching, and nightly email alerts.
+- **Hosted 7-tool Worker & Explorer (`deploy/sam-gov/`):** Opportunity search and summaries, the 6-year archive, attachment text, entity and exclusion search (close-name suggestions, SBA lapsed status, 1,000-record cap), answer caching, and nightly email alerts.
 
 Earlier October 2026 content audit results are in the [October 10, 2026 release record](../../docs/releases/2026-10-10-content-audit.md).
 

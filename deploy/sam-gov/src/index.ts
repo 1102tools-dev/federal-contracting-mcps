@@ -5,6 +5,7 @@ import {mintRequestId, rateLimited, REQUEST_ID_HEADER, withToolCallLog, withinEx
 export {RateCounter} from "../../shared/rate-counter.ts";
 import {ARCHIVED_NOTICE_DOWN, getPartialDataStatus, HANDLERS, TOOLS, ToolError, loadingMarkerFresh, type Database} from "./tools.ts";
 import type {AttachmentsBucket} from "./attachments.ts";
+import {attachmentIndexDb} from "./attachment-search.ts";
 import {attachmentsBucket, logBackup, noticesDb, noticesOriginEnabled, type BoxFirstTrace} from "./box-first.ts";
 import {ARCHIVE_BUSY_WAIT_MS, createRemoteHistoryDb, HistoryOriginError, originUnreachable} from "./remote-sqlite.ts";
 import {createEntityOriginDb, D1_FALLBACK, EntityOriginError, entityOriginFinal, ORIGIN_DEGRADED_NOTES, originEnabled, withOriginFallback, type OriginDataset} from "./entity-origin.ts";
@@ -34,6 +35,8 @@ const CACHE_SECONDS: Record<string, number> = {
   get_data_status: 60,
   search_opportunities: 300,
   get_opportunity: 3600,
+  // The index follows the attachment files a little later than their stamp says.
+  search_attachments: 300,
   summarize_opportunities: 300,
   search_entities: 3600,
   search_exclusions: 3600,
@@ -41,6 +44,7 @@ const CACHE_SECONDS: Record<string, number> = {
 const LOAD_KEYED: Record<string, "opportunities" | "public"> = {
   search_opportunities: "opportunities",
   get_opportunity: "opportunities",
+  search_attachments: "opportunities",
   summarize_opportunities: "opportunities",
   search_entities: "public",
   search_exclusions: "public",
@@ -437,7 +441,9 @@ export async function handleMessage(
       const usedParams = usedParamKeys(name, argRecord);
       if (usedParams.length) trace.params = usedParams;
       const box: BoxFirstTrace = {origin: 0, backup: 0};
-      const db = noticesDb(env, readSession(env.DB), box, trace.requestId ? {[REQUEST_ID_HEADER]: trace.requestId} : undefined);
+      const originHeaders = trace.requestId ? {[REQUEST_ID_HEADER]: trace.requestId} : undefined;
+      const db = noticesDb(env, readSession(env.DB), box, originHeaders);
+      const attachmentIndex = attachmentIndexDb(env, originHeaders);
       const attachments = attachmentsBucket(env, env.ATTACHMENTS_R2, box);
       const entityDb = env.ENTITY_DB && readSession(env.ENTITY_DB);
       const {historyDb, historyDbOlder} = resolveHistoryDbs(env);
@@ -460,7 +466,7 @@ export async function handleMessage(
       const ttl = usesLiveDeadlines ? 300 : CACHE_SECONDS[name];
       const cache = ttl ? env.ANSWER_CACHE ?? (globalThis as {caches?: {default?: AnswerCache}}).caches?.default : undefined;
       const keyed = LOAD_KEYED[name];
-      const needsHistory = Boolean(historyDb) && (name === "get_opportunity" || wantsArchived(argRecord));
+      const needsHistory = Boolean(historyDb) && (name === "get_opportunity" || name === "search_attachments" || wantsArchived(argRecord));
       const useEdgeMemCache = Boolean((globalThis as {caches?: {default?: AnswerCache}}).caches?.default) && !env.ANSWER_CACHE;
       const rawStamp = cache && keyed
         ? await getLoadStamp(useEdgeMemCache, keyed, toolDb, new Date(), keyed === "opportunities" && needsHistory ? historyDb : undefined, keyed === "opportunities" && needsHistory ? historyDbOlder : undefined, toolOnOrigin ? "entity-origin" : "")
@@ -469,7 +475,7 @@ export async function handleMessage(
       // so expired solicitation deadlines drop out of cached answers immediately when their deadline passes.
       // Bucket other load-keyed tools (get_opportunity, search_entities, search_exclusions) into hourly UTC intervals
       // so file_age_hours, stale flags, and SBA certification lapsed status never freeze for 24 hours.
-      const attStamp = name === "get_opportunity" && rawStamp !== null && cache ? await attachmentsStamp(useEdgeMemCache, attachments) : "";
+      const attStamp = (name === "get_opportunity" || name === "search_attachments") && rawStamp !== null && cache ? await attachmentsStamp(useEdgeMemCache, attachments) : "";
       const stamp = rawStamp === null
         ? null
         : usesLiveDeadlines
@@ -495,7 +501,7 @@ export async function handleMessage(
       const toolError = (message: string) => ({jsonrpc: "2.0", id, result: {content: [{type: "text", text: JSON.stringify({error: message})}], structuredContent: {error: message}, isError: true}});
       const nameIndexDb = env.NAME_INDEX_DB && readSession(env.NAME_INDEX_DB);
       const runOn = (target: Database, entities: Database, names: Database | undefined, exclusions: Database) =>
-        handler(target, args, entities, names, historyDb, historyDbOlder, attachments, exclusions);
+        handler(target, args, entities, names, historyDb, historyDbOlder, attachments, exclusions, attachmentIndex);
       // D1 answers (labeled degraded) only while every dataset this tool read from the origin keeps its fallback.
       const fallback = onOrigin.every(dataset => D1_FALLBACK[dataset])
         ? () => runOn(entityTool ? entityDb : db, entityDb, nameIndexDb, entityDb)
@@ -546,7 +552,7 @@ export async function handleMessage(
             : `${what} is temporarily unavailable.${caution} Try again in a minute.`);
         }
         if (error instanceof HistoryOriginError) {
-          if (name === "get_opportunity") {
+          if (name === "get_opportunity" || name === "search_attachments") {
             return toolError(ARCHIVED_NOTICE_DOWN);
           }
           return toolError("SAM.gov 6-year historical archive is temporarily unavailable. Live active notices are still searchable (omit include_archived or set include_archived to false).");
