@@ -41,7 +41,7 @@ test("terms: symbols that touch a word stay with it, other punctuation does not"
     ["C++", true, "C", ["", "++"]], ["C#", true, "C", ["", "#"]], [".NET", true, "NET", [".", ""]], ["OASIS+", true, "OASIS", ["", "+"]], ["50%", true, "50", ["", "%"]],
     ["$5,000", true, "5 000", ["$", " ", ""]], ["R&D", true, "R D", ["", "&", ""]], ["@navy", true, "navy", ["@", ""]]]);
   assert.deepEqual(typed('"C++ developer" "the .NET, page" "**C++**"'), [["C++ developer", true, "C developer", ["", "++ ", ""]], ["the .NET, page", true, "the NET page", ["", " .", " ", ""]], ["C++", true, "C", ["", "++"]]]);
-  for (const plain of ["52.211-12", "follow-on", "site_visit", "contractor's", "24/7", "8(a)", "insurance.", '"insurance?"', "(insurance)", "...insurance", "R & D", "[insurance],", "insur*", "'insurance'", "<insurance>", "`insurance`"]) {
+  for (const plain of ["52.211-12", "follow-on", "site_visit", "contractor's", "24/7", "SF-30", "FA8652-26-R-0001", "36C24E-26-AP-0462", "52.212-4(a)", "insurance.", '"insurance?"', "(insurance)", "...insurance", "R & D", "[insurance],", "insur*", "'insurance'", "<insurance>", "`insurance`"]) {
     const terms = attachmentTerms(plain);
     assert.deepEqual([terms.words.some(({symbols}) => symbols), terms.ignored], [false, []], plain);
   }
@@ -49,6 +49,15 @@ test("terms: symbols that touch a word stay with it, other punctuation does not"
   for (const out of ["-C++", '-"C++"', "NOT C++"]) assert.deepEqual([attachmentTerms(`lathe ${out}`).without?.words, attachmentTerms(`lathe ${out}`).without?.symbols.length], [["C++"], 1], out);
   assert.deepEqual(attachmentTerms("lathe -.NET -bond").without, {words: [".NET", "bond"], match: '"bond"', symbols: [{match: '"NET"', how: {words: [["NET"]], gaps: [".", ""], star: false}}]});
   assert.deepEqual(attachmentTerms("\u00a7508 >50% <b> 3\u00b0").ignored, [{symbols: "\u00a7", typed: "\u00a7508"}, {symbols: ">", typed: ">50%"}, {symbols: "\u00b0", typed: "3\u00b0"}]);
+});
+
+test("terms: short codes keep their punctuation and numbers with commas are whole", () => {
+  const typed = (words: string) => attachmentTerms(words).words.map(({word, symbols, match, how: {joins, number}}) => [word, symbols, match, joins, number]);
+  assert.deepEqual(typed('"8(a)" 8(a), "8 (A)" A-10 "A-10"'), [["8(a)", true, '"8 a"', ["", "(", ")"], undefined], ["8 (A)", true, '"8 A"', ["", "(", ")"], undefined],
+    ["A-10", true, '"A 10"', ["", "-", ""], undefined]]);
+  assert.deepEqual(typed('675,008.12 "5,000 square feet"'), [["675,008.12", true, '"675 008 12"', undefined, true], ["5,000 square feet", true, '"5 000 square feet"', undefined, true]]);
+  for (const plain of ["1.8(a)", "12(ab)", "8 a", "A 10", "1, 2 and 3", "10,20", "2026-12-31"]) assert.deepEqual(attachmentTerms(`"${plain}"`).words.map(({how}) => [how.joins, how.number]), [[undefined, undefined]], plain);
+  assert.deepEqual(attachmentTerms('lathe -"8(a)"').without?.symbols.map(({how}) => how.joins), [["", "(", ")"]]);
 });
 
 test("terms: a word in capitals does not find its plural, which can be another word", () => {

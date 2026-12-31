@@ -73,6 +73,13 @@ def server(tmp_path, monkeypatch):
     httpd.shutdown()
 
 
+def _index_module():
+    spec = importlib.util.spec_from_file_location("sam_attachments_index_across", ROOT / "deploy/origin/sam_attachments_index.py")
+    index = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(index)
+    return index
+
+
 def search(address, searches):
     done = subprocess.run(["node", "--no-warnings", str(WORKER / "test/across-notices-origin.ts"), address, json.dumps(searches)], capture_output=True, text=True, timeout=120)
     assert done.returncode == 0, done.stderr
@@ -147,3 +154,66 @@ def test_no_query_about_versions_posted_in_the_same_second_is_refused(server, tm
     answers = search(server, [{"keywords": '"zero trust"', **one} for one in asked])
     assert [(one["refused"], one["error"]) for one in answers] == [([], None)] * 4
     assert [one["found"] for one in answers] == [[["a", False]]] * 3 + [[]]
+
+
+def test_phrases_over_a_page_end_and_other_spellings_are_found(server, tmp_path):
+    index = _index_module()
+    text = ("--- Page 1 ---\nOfferors hold an active assessment score posted in SPRS\n\n--- Page 2 ---\nat the time of award evaluation, with \u00bd inch plywood.\n\n"
+            "--- Page 3 ---\nThe speci\ufb01cations limit CO\u2082. Performance is checked: perfor-\nmance standards are met.")
+    writer = index._Writer(tmp_path / "index.sqlite")  # the texts it had stay as older code indexed them
+    writer.put(A, "2026", [{"filename": "a.pdf", "status": "ok", "text": text}])
+    writer.finish()
+    writer.db.close()
+    over = '"score posted in SPRS at the time of award evaluation"'
+    cases = {over: 1, f"{over} offerors": 1, '"posted in SPRS at"': 1, '"time of award"': 2, '"1/2 inch plywood"': 2, "CO2": 3, "CO\u2082": 3, "specifications CO2": 3, "specif*": 3,
+             '"performance standards are met"': 3}
+    answers = search(server, [{"keywords": words, **more} for words in cases for more in ({}, {"solicitation_number": "SOL-a"})])
+    assert [one for one in answers if one["refused"] or one["error"]] == []
+    assert [(one["args"]["keywords"], one["ids"]) for one in answers] == [(words, [A]) for words in cases for _ in range(2)]
+    said = {one["args"]["keywords"]: one["snippets"][0] for one in answers[::2]}
+    assert "posted in SPRS at the time of award evaluation" in said[over] and "speci\ufb01cations limit CO\u2082" in said["specifications CO2"]
+    # Without such a phrase nothing of the next page is shown, and a broken word is shown as it is written.
+    assert "plywood" in said['"time of award"'] and "cations" not in said['"time of award"'] and "perfor- mance standards" in said['"performance standards are met"']
+    [none] = search(server, [{"keywords": '"SPRS award"'}])
+    assert (none["found"], none["error"]) == ([], None)
+
+
+@pytest.mark.parametrize("renewed", [False, True])
+def test_short_codes_and_numbers_are_whole_and_hidden_pages_are_not_searched(server, tmp_path, renewed):
+    index = _index_module()
+    pages = ["An 8(a) firm flies the A\u201110 for $2,675,008.12.", "8 a. Group A, 10 units at 675,009.", "WKH DQG IRU ZLWK WKDW WKLV VKDOO " * 5, "The offset."]
+    text = "\n\n".join(f"--- Page {number} ---\n{page}" for number, page in enumerate(pages, 1))
+    if renewed:
+        (tmp_path / "index.sqlite").unlink()
+        index._create(tmp_path / "index.sqlite")
+    writer = index._Writer(tmp_path / "index.sqlite")
+    writer.put(A, "2026", [{"filename": "a.pdf", "status": "ok", "text": text}])
+    writer.finish()
+    writer.db.close()
+    cases = {'"8(a)"': True, "8(a) A-10": True, '"8(b)"': False, "A-10": True, "A-11": False, "2,675,008.12": True, "675,008.12": False, "675,008": False, "675,009": True, "WKH": False, 'offset -"8(b)"': True,
+             '8(a) -"675,008"': True, '8(a) -"2,675,008.12"': False}
+    answers = search(server, [{"keywords": words, **more} for words in cases for more in ({}, {"solicitation_number": "SOL-a"})])
+    assert [one for one in answers if one["refused"] or one["error"]] == []
+    across, inside = ([bool(one["ids"]) for one in answers[half::2]] for half in (0, 1))
+    assert dict(zip(cases, across)) == dict(zip(cases, inside)) == cases
+
+
+def test_the_index_shows_a_text_as_get_opportunity_does():
+    index = _index_module()
+    codes, shifted = "".join(chr(14 + i % 18) for i in range(300)), "WKH DQG IRU ZLWK WKDW WKLV VKDOO " * 5
+    viewer = "To view the full contents of this document, you need a later version of the PDF viewer."
+    words = "The contractor shall provide all of the services and supplies that this contract requires. " * 8
+    pages = lambda *each: "\n\n".join(f"--- Page {number} ---\n{page}" for number, page in enumerate(each, 1))
+    texts = ["", "plain  \n\n\n\ntext \r\n end ", codes, shifted, viewer, pages("one", codes, "three"), pages(shifted, viewer), "Before\n" + pages(codes), pages(words + codes[:60], "x"),
+             pages("\uf053\uf045\uf045 \uf041", "\uf0b7 item"), pages("a", index.UNREADABLE_PAGE, "b"), pages("a\x07b", "\ufffd" * 30, "caf\u00e9 \U0001d400"), pages("one", viewer + words * 4)]
+    files = [{"filename": "a.pdf", "status": status, "text": text, **more} for text in texts for status in ("ok", "ok_ocr", "partial")
+             for more in ({}, {"pdf_pages": 9, "scanned_pages": 8}, {"pdf_pages": 9, "scanned_pages": 8, "extractor_version": 2}, {"pdf_pages": 9, "scanned_pages": 1, "extractor_version": 2})]
+    code = """import {readFileSync} from "node:fs";
+        const {cleanAttachmentTextDetailed, buildAttachmentManifest} = await import(process.argv[1]);
+        const files = JSON.parse(readFileSync(0, "utf8"));
+        console.log(JSON.stringify(buildAttachmentManifest({files}).files.map(({chars, status}, i) => [cleanAttachmentTextDetailed(files[i].text).text, chars, status])));"""
+    done = subprocess.run(["node", "--no-warnings", "--input-type=module", "-e", code, (WORKER / "src/attachments.ts").as_uri()], input=json.dumps(files), capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    for file, theirs in zip(files, json.loads(done.stdout), strict=True):
+        text, hidden = index.shown_text(file["text"])
+        assert [text, index.units(text)] == theirs[:2] and (not text or index.shown_status(file, text, hidden) == theirs[2]), file

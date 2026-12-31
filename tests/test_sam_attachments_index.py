@@ -66,7 +66,16 @@ class Served:
         """Every word of every passage is in the index, and nothing else is."""
         db = index.connect(self.live, write=True)
         try:
-            db.execute("INSERT INTO passages_fts (passages_fts, rank) VALUES ('integrity-check', 1)")
+            db.execute("INSERT INTO passages_fts (passages_fts) VALUES ('integrity-check')")
+            old = {number for number, in db.execute("SELECT text FROM words_left")}
+            db.execute(f"CREATE VIRTUAL TABLE temp.again USING fts5(text, content='', tokenize='{index.TOKENIZER}')")
+            for number, words in db.execute("SELECT id, text FROM passages_text").fetchall():
+                db.execute("INSERT INTO again (rowid, text) VALUES (?, ?)", (number, words if number >> 16 in old else index.indexed_words(words)))
+            held = []
+            for name, schema in (("passages_fts", "main"), ("again", "temp")):
+                db.execute(f"CREATE VIRTUAL TABLE temp.{name}_words USING fts5vocab({schema}, {name}, instance)")
+                held.append(db.execute(f"SELECT term, doc, offset FROM {name}_words ORDER BY 1, 2, 3").fetchall())
+            assert held[0] == held[1]
             assert db.execute("SELECT count(*) FROM passages WHERE id >> 16 NOT IN (SELECT id FROM texts)").fetchone() == (0,)
             assert db.execute("SELECT count(*) FROM texts WHERE id NOT IN (SELECT text_id FROM notice_files WHERE text_id IS NOT NULL)").fetchone() == (0,)
         finally:
@@ -239,7 +248,7 @@ def test_what_the_reader_says_is_not_in_the_index(served):
     found = list(index.passages_of(index.served_text(SCANNED)))
     assert [(page, words.split()[0]) for page, _at, _own, words in found] == [(1, "Solicitation"), (2, "The"), (3, "Delivery")]
     for _page, at, own, words in found:
-        assert utf16[2 * at:2 * (at + own)].decode("utf-16-le") == words
+        assert utf16[2 * at:2 * (at + own)].decode("utf-16-le") == words.partition(index.PAGE_END)[0]
     served.check()
 
 
@@ -504,6 +513,7 @@ def test_the_worker_tests_search_an_index_made_by_this_code(served):
     for notice, bundle in json.loads((FIXTURE / "bundles.json").read_text()).items():
         served.put(notice, body=gzip.compress(json.dumps(bundle).encode()))
     served.update()
+    older(served)  # what those tests have in place of the query server does not know indexed_words; test_sam_across_notices_origin.py has the server
     path = FIXTURE / "index.sqlite"
     if os.environ.get("UPDATE_FIXTURE"):
         path.unlink(missing_ok=True)
@@ -695,3 +705,302 @@ def test_the_query_server_answers_from_it(served, tmp_path, monkeypatch):
     assert len(ask(sql, '"zero trust"')[1]["results"]) == 4  # the new file answers at once
     os.utime(served.live.with_suffix(".checked"), (0, 0))
     assert ask("SELECT 1")[0] == 503  # not kept up
+
+
+# ---------- matching: single characters, page ends, broken words, short codes, numbers ----------
+
+BREAK = "--- Page 1 ---\nAn active 800-171 assessment score posted in SPRS\n\n--- Page 2 ---\nat the time of award evaluation. R&D here.\n--- Page 3 ---\n\U0001f600 Last"
+
+
+def test_single_characters_are_indexed_as_the_letters_and_digits_they_stand_for():
+    plain = index.plain_characters
+    assert plain("speci\ufb01cations a\ufb00ect o\ufb03ce ba\ufb04e \ufb02ow") == "specifications affect office baffle flow"
+    assert plain("CO\u2082 C\u2082H\u2086 ft\u00b2 m\u00b3/h 5\u1d57\u02b0 \uff21\uff11 \U0001d400b") == "CO2 C2H6 ft2 m3/h 5th A1 Ab"
+    # A raised digit after a number is a power or a footnote; a fraction is two numbers, and the query server looks for both.
+    for same in ("10\u00b3 10\u00b2\u00b3 2019\u00b9", "\u00bd 3\u00bd", "45\u00ba 1\u00aa", "r\u00e9sum\u00e9 \u2462 \u2122 plain"):
+        assert plain(same) == same
+
+
+def test_a_page_ends_with_the_first_words_of_the_next():
+    text = index.served_text(BREAK)
+    utf16 = text.encode("utf-16-le")
+    first, second, third = index.passages_of(text)
+    for _page, at, own, words in (first, second, third):
+        mine, _, more = words.partition(index.PAGE_END)
+        assert utf16[2 * at:2 * (at + own)].decode("utf-16-le") == mine
+        if more:  # as far away as in the text
+            following = at + index.units(words) - index.units(more.lstrip())
+            assert utf16[2 * following:].decode("utf-16-le").startswith(more.lstrip())
+    assert first[3].endswith("at the time of award evaluation. R&D here") and second[3].endswith("Last") and index.PAGE_END not in third[3]
+    assert index.indexed_words(first[3]).split()[-3:] == ["\ue000evaluation.", "\ue000R&\ue000D", "\ue000here"]
+    # At most so many words, whole ones; none of what comes after the last page or before the first; no character of the file's own is taken for the end.
+    pages = "\n".join(f"--- Page {page} ---\n{words}" for page, words in ((1, "one\x1dtwo"), (2, " ".join(f"w{i}" for i in range(90))), (3, "x" * 500), (4, "end")))
+    found = [words.partition(index.PAGE_END) for *_, words in index.passages_of(f"Cover\n{pages}\n--- [Notes] ---\nEnd.")]
+    assert [more.split() for _, _, more in found] == [[], [f"w{i}" for i in range(index.NEXT_WORDS)], [], ["end"], [], []]
+    assert found[1][0].split() == ["one", "two"]
+
+
+def test_a_word_broken_at_a_line_end_is_joined_only_when_the_text_shows_it_is_one():
+    joined = lambda text: index._join_broken(text).replace(index.JOINED, "|")
+    assert joined("Performance: perfor-\nmance standards") == "Performance: perfor|mance standards"
+    for same in ("perfor-\nmance standards",  # nothing says it is one word
+                 "onsite, on time, a site; on-\nsite", "costplus cost-plus cost-\nplus", "low-cost-\nplus costplus", "ab1-\ncd ab1cd", "nonfederal non-\nfederal"):
+        assert joined(same) == same
+    text = "Performance. perfor-\nmance"
+    assert index.units(index._join_broken(text)) == index.units(text)
+
+
+def older(served):
+    """The index as code from before indexed_words made it: its words are those of the text."""
+    db = index.connect(served.live, write=True)
+    db.create_function("own", 1, lambda packed: index.pack(index.unpack(packed).partition(index.PAGE_END)[0].replace(index.JOINED, "-\n")))
+    db.executescript("INSERT INTO passages_fts (passages_fts) VALUES ('delete-all'); UPDATE passages SET packed = own(packed);"
+                     "INSERT INTO passages_fts (rowid, text) SELECT id, text FROM passages_text; DROP TABLE words_left; DELETE FROM meta WHERE key = 'words_next'; DELETE FROM symbol_words")
+    db.executemany("INSERT INTO symbol_words VALUES (?, ?)", [(word, number) for number, words in db.execute("SELECT id, text FROM passages_text").fetchall()
+                                                              for word in sorted(index.symbol_words(words))])
+    db.close()
+
+
+FI = "The speci\ufb01cations of CO\u2082."
+
+
+def test_an_index_from_older_code_is_kept_in_step_and_then_built_anew(served, monkeypatch):
+    monkeypatch.setattr(index, "COMMIT_NOTICES", 1)
+    monkeypatch.setattr(index, "REINDEX_PAUSE_SECONDS", 0)
+    for notice, text in ((A, FI), (B, BREAK), (C, "C++ and plain"), (D, FI + " Two")):
+        served.put(notice, ("a.txt", text))
+    served.update()
+    assert index.words_left(served.live) == 0 and index.renew(served.path, budget_s=60)[1] == 0 and len(served.find("specifications")) == 2
+    older(served)
+    assert index.words_left(served.live) == 4 and served.find("specifications") == []
+
+    # An ordinary run takes an old text out by the words it was indexed with, and adds new ones as they should be.
+    served.drop(D)
+    served.put(E, ("e.txt", FI + " Three"))
+    served.update()
+    assert served.find("specifications") == [(E, 0)] and index.words_left(served.live) == 3
+    served.check()
+
+    renewing = served.live.with_suffix(".renewing")
+    before, asked = served.live.read_bytes(), []
+    line, left = index.renew(served.path, budget_s=60, stop=lambda: asked.append(1) or len(asked) > 2)
+    assert left == 2 and "the old index is still served" in line and served.live.read_bytes() == before and renewing.exists()
+    # The job goes on meanwhile; what it changed is in the new index too.
+    served.put(A, ("a.txt", "Changed"))
+    served.put(E, ("e.txt", FI + " Four"))
+    served.update()
+    assert renewing.exists()
+    numbers = {number for number, in index.connect(served.live).execute("SELECT id FROM texts")}
+    line, left = index.renew(served.path, budget_s=60)
+    assert left == 0 and "the new index is served" in line and not renewing.exists() and index.words_left(served.live) == 0
+    assert served.find("specifications") == [(E, 0)] and served.find("changed") == [(A, 0)] and served.find("four") == [(E, 0)] and served.find("two") == []
+    after = {number for number, in index.connect(served.live).execute("SELECT id FROM texts")}
+    assert min(after) > max(numbers)  # no number names another text
+    assert index.symbols_filled(served.live) and index.notes_left(served.live) == [] and served.update().startswith("in step")
+    served.check()
+    index.remove(served.path)
+    assert not served.live.exists()
+
+
+def test_a_text_that_older_code_added_to_a_new_index_is_known(served):
+    served.put(A, ("a.txt", FI))
+    served.update()
+    db = index.connect(served.live, write=True)
+    db.execute("UPDATE meta SET value = (SELECT max(id) FROM texts) WHERE key = 'words_next'")
+    db.close()
+    assert index.words_left(served.live) == 1
+    served.put(B, ("b.txt", "other"))
+    served.update()
+    assert index.words_left(served.live) == 1
+
+
+def test_a_bundle_that_cannot_be_read_does_not_keep_the_new_index_back(served, capsys):
+    served.put(A, ("a.txt", FI))
+    served.update()
+    older(served)
+    served.put(B, body=b"not a bundle")
+    line, left = index.renew(served.path, budget_s=60)
+    assert left == 0 and "1 failed" in line and served.find("specifications") == [(A, 0)] and "was not indexed" in capsys.readouterr().out
+
+
+def test_the_renew_command_does_not_run_beside_a_load(served, tmp_path, monkeypatch, capsys):
+    paths = [str(served.path), str(tmp_path / "sync.lock")]
+    monkeypatch.setattr(index.os, "sched_setaffinity", lambda pid, cores: None, raising=False)
+    monkeypatch.setattr(index.os, "nice", lambda _by: 10)
+    monkeypatch.setattr(index.signal, "signal", lambda *_: None)
+    served.put(A, ("a.txt", FI))
+    served.update()
+    older(served)
+    before = served.live.read_bytes()
+    with pytest.raises(SystemExit):
+        index.main(["--renew", *paths])
+    assert "--renew needs the job's sync.lock" in capsys.readouterr().err
+    (tmp_path / "sync.lock").touch()
+    monkeypatch.setattr(index, "_loads_running", lambda: ["sam-history-sync.service"])
+    assert index.main(["--renew", *paths]) == 3 and "sam-history-sync.service running" in capsys.readouterr().out
+    monkeypatch.setattr(index, "_loads_running", lambda: [])
+    assert served.live.read_bytes() == before and index.main(["--check-words", paths[0]]) == 3
+    assert index.main(["--renew", *paths]) == 0 and index.main(["--check-words", paths[0]]) == 0
+    assert "0 texts indexed by older code" in capsys.readouterr().out and served.find("specifications") == [(A, 0)]
+
+
+@pytest.fixture
+def server(served, monkeypatch):
+    pytest.importorskip("starlette")
+    srv = load("sam_history_server_words_test", ROOT / "deploy/origin/sam-history/server.py")
+    monkeypatch.setattr(srv, "INDEX_DB_PATH", str(served.live))
+    notices = served.live.with_name("notices.sqlite")
+    sqlite3.connect(notices).close()
+    monkeypatch.setattr(srv, "NOTICES_DB_PATH", str(notices))
+    monkeypatch.setattr(srv, "DB_PATH", str(served.live.with_name("none.sqlite")))
+    return srv
+
+
+SPANS = "SELECT p.page, p.at, match_spans(highlight(passages_fts, 0, '[1102tools:<]', '[1102tools:>]'), p.own) AS spans FROM passages_fts CROSS JOIN passages p ON p.id = passages_fts.rowid WHERE passages_fts MATCH ? ORDER BY 1, 2"
+
+
+def test_the_server_knows_what_the_index_does_to_words(server):
+    assert (server.PAGE_END, server.NEXT_PAGE, server.JOINED, server.NEXT_WORDS) == (index.PAGE_END, index.NEXT_PAGE, index.JOINED, index.NEXT_WORDS)
+    every = [chr(code) for code in range(0x20, 0x1E000) if not 0xD800 <= code < 0xE000]
+    assert [server._plain_characters("a" + one) for one in every] == [index.plain_characters("a" + one) for one in every]
+
+
+@pytest.mark.parametrize("old", [False, True])
+def test_a_phrase_is_found_over_a_page_end_and_in_its_other_spellings(served, server, old):
+    served.put(A, ("a.pdf", BREAK), ("b.txt", FI + " 3\u00bd inch, \u00bd inch plywood, 1/4 inch"), ("c.txt", "Performance. perfor-\nmance standards are met"))
+    served.update()
+    if old:
+        older(served)
+
+    def places(match):
+        """The text at each match, by page."""
+        texts = [index.served_text(text).encode("utf-16-le") for text in (BREAK, FI + " 3\u00bd inch, \u00bd inch plywood, 1/4 inch", "Performance. perfor-\nmance standards are met")]
+        out = []
+        for row in server._run_index_sync([(SPANS, [match])], False)[0]["results"]:
+            spans = json.loads(row["spans"])
+            for start, end in zip(spans[::2], spans[1::2]):
+                shown = [text[2 * (row["at"] + start):2 * (row["at"] + end)].decode("utf-16-le", "replace") for text in texts]
+                out.append((row["page"], shown))
+        return out
+
+    said = lambda match, words, page=None: any(at == page and words in shown for at, shown in places(match))
+    # Over the end of page 1, and named by it.
+    over = "score posted in SPRS\n\n--- Page 2 ---\nat the time of award evaluation"
+    assert said('"score posted in SPRS at the time of award evaluation"', over, 1) == (not old)
+    assert len(places('"score posted in SPRS at the time of award evaluation"')) == (0 if old else 1)
+    # The next page's words alone are on that page only, and so is a phrase of them.
+    for match in ('"award"', '"time of award"', '"evaluation"*'):
+        assert [page for page, _ in places(match)] == [2], match
+    assert said('"specifications"', "speci\ufb01cations") == (not old) and said('"speci\ufb01cations"', "speci\ufb01cations")
+    assert said('"CO2"', "CO\u2082") == (not old) and said('"CO\u2082"', "CO\u2082") and said('"specif"*', "speci\ufb01cations") == (not old)
+    assert said('"1 2 inch plywood"', "\u00bd inch plywood") and said('"3 1 2 inch"', "3\u00bd inch") and said('"\u00bc inch"', "1/4 inch")
+    assert said('"performance standards are met"', "perfor-\nmance standards are met") == (not old)
+    # What the index has as typed is asked for as typed.
+    conn = server._index_connection()
+    try:
+        asked = [(SPANS, ['"posted in SPRS"']), ("SELECT 1 FROM notices WHERE notice_id = ?", ['"posted in SPRS at"'])]
+        assert server._widened(conn, asked) == (asked, False)
+        listed = json.dumps(['"posted"', '"time of award"'])
+        assert server._widened(conn, [(" MATCH ", [listed])]) == ([(" MATCH ", [listed])], False)
+        over = json.dumps(["(\"SPRS at\" OR \"SPRS \ue000at\")", '"award"']) if not old else json.dumps(['"SPRS at"', '"award"'])
+        assert server._widened(conn, [(" MATCH ", [json.dumps(['"SPRS at"', '"award"'])])]) == ([(" MATCH ", [over])], not old)
+        near = 'NEAR("1 2 inch" "SPRS at", 20)'
+        assert server._widened(conn, [(" MATCH ", [near])]) == ([(" MATCH ", [near])], False)
+    finally:
+        conn.close()
+
+
+def test_what_leaves_the_server_is_as_written(served, server):
+    text = "Performance. perfor-\nmance standards are met"
+    served.put(A, ("c.txt", text))
+    served.update()
+    rows = server._run_index_sync([("SELECT unpack(packed) AS text, snippet(passages_fts, 0, '', '', '', 20) AS snip FROM passages_fts CROSS JOIN passages p ON p.id = passages_fts.rowid WHERE passages_fts MATCH ?", ['"standards"'])], False)[0]["results"]
+    assert rows == [{"text": text, "snip": text}]
+    # The wording around a match does not reach into the next page.
+    mark = f"one {server.MATCH_OPEN}two{server.MATCH_CLOSE} three"
+    assert server._wording(mark) == server._wording(f"{mark}\n{server.PAGE_END}   four five")
+
+
+def test_short_codes_and_whole_numbers(served, server):
+    how = lambda words, gaps, **more: json.dumps([{"words": [[word] for word in words.split()], "gaps": gaps, "star": False, **more}])
+    has = lambda how, text: bool(server._exact_words(index.pack(text), how, "[]"))
+    eight, warthog = how("8 a", ["", " ", ""], joins=["", "(", ")"]), how("A 10", ["", " ", ""], joins=["", "-", ""])
+    for text in ("an 8(a) firm", "8(A)", "8 (a)", "8( a )", "SECTION 8(a)."):
+        assert has(eight, text), text
+    for text in ("7 7 8 8 A A B B", "8 a", "8. A", "18(a)", "1.8(a)", "8(ab)", "8) a)", "8(b)(a)"):
+        assert not has(eight, text), text
+    for text in ("the A-10 aircraft", "a-10", "A\u201310", "A\u201110", "A\u00ad10", "A-\n10", "A -10"):
+        assert has(warthog, text), text
+    for text in ("a 10% phase imbalance", "a. 10", "Group A - 10 units", "A-100", "A-10,000", "BA-10", "A(10)"):
+        assert not has(warthog, text), text
+    amount, area = how("675 008 12", ["", " ", " ", ""], number=True), how("250 000", ["", " ", ""], number=True)
+    assert has(amount, "$675,008.12") and has(amount, "is 675,008.12.") and not has(amount, "$2,675,008.12")
+    assert has(area, "$250,000.00") and has(area, "250,000, 300") and not has(area, "1,250,000") and not has(area, "250,000,000")
+    # The codes are in the index's table, once every text is indexed by this code; numbers are not. Without the two keys all is as before.
+    for text in ("an 8(a) firm", "8 (A)", "8( a )", "7 7 8 8 A A B B", "18(a)", "1.8(a)", "8(ab)", "the A-10", "A\u201310", "A-\n10", "A -10", "Group A - 10", "A-100", "A-10,000", "BA-10", "A(10)", "8-A"):
+        for term, key in ((eight, "8(a)"), (warthog, "a-10")):
+            assert json.loads(server._symbol_keys(term, "[]")) == [[key, key, 2, 1]] and has(term, text) == (key in index.short_codes(text)), (key, text)
+    assert server._symbol_keys(eight, "[]", False) is None and server._symbol_keys(area, "[]") is None
+    assert has(how("8 a", ["", " ", ""]), "8 8 A A") and has(how("250 000", ["", " ", ""]), "1,250,000")
+    # A term with a symbol: over a page's end, not in the next page alone, and with a joined character.
+    served.put(A, ("a.pdf", BREAK))
+    served.update()
+    packed = [row[0] for row in index.connect(served.live).execute("SELECT packed FROM passages ORDER BY id")]
+    rd, evaluation = how("R D", ["", "&", ""]), how("SPRS at the time of award evaluation R D here", ["", *[" "] * 7, "&", " ", ""])
+    assert [server._exact_words(one, rd, "[]") for one in packed] == [0, 2, 0] and [server._exact_words(one, evaluation, "[]") for one in packed] == [2, 0, 0]
+    [[first, last, _, whole]] = [key for key in json.loads(server._symbol_keys(evaluation, "[]")) if key[0].endswith(" ")]
+    assert not whole and index.connect(served.live).execute("SELECT passage & 65535 FROM symbol_words WHERE word BETWEEN ? AND ?", (first, last)).fetchall() == [(0,)]
+    assert has(how("R D specifications", ["", "&", " ", ""]), "R&D speci\ufb01cations") and has(how("office R D", ["", " ", "&", ""]), "o\ufb03ce R&D")
+
+
+def test_a_phrase_on_very_many_pages_is_not_looked_for_over_page_ends_across_notices(served, server, monkeypatch):
+    served.put(A, ("a.pdf", BREAK), ("b.txt", "posted in SPRS at once"))
+    served.update()
+    monkeypatch.setattr(server, "COMMON_PAGES", 1)
+    conn = server._index_connection()
+    try:
+        many, few = '"SPRS at"', '"SPRS at the"'
+        for ranks in ("SELECT bm25(f) FROM f WHERE f MATCH ?", "SELECT exact_rank(x) FROM f WHERE f MATCH ?"):
+            assert server._widened(conn, [(ranks, [many])]) == ([(ranks, [many])], False)
+            assert server._widened(conn, [(ranks, [few])])[1]
+        assert server._widened(conn, [(SPANS, [many])])[1]  # in one notice each place counts
+        conn.set_authorizer(None)  # as when the connection is opened
+        assert server._words_filled(conn)
+    finally:
+        conn.close()
+    older(served)
+    conn = server._index_connection()
+    try:
+        code = json.dumps([{"words": [["8"], ["a"]], "gaps": ["", " ", ""], "joins": ["", "(", ")"], "star": False}])
+        conn.set_authorizer(None)
+        assert not server._words_filled(conn) and conn.execute("SELECT symbol_keys(?, '[]')", (code,)).fetchone() == (None,)
+    finally:
+        conn.close()
+
+
+def test_pages_get_opportunity_does_not_show_are_not_indexed(served):
+    codes = "".join(chr(14 + i % 18) for i in range(300))
+    shifted = "WKH DQG IRU ZLWK WKDW WKLV VKDOO " * 5
+    viewer = "To view the full contents of this document, you need a later version of the PDF viewer."
+    text = f"--- Page 1 ---\nalpha\n\n--- Page 2 ---\n{codes}\n\n--- Page 3 ---\n{shifted}\n\n--- Page 4 ---\n{viewer}\n\n--- Page 5 ---\nbravo"
+    shown, hidden = index.shown_text(text)
+    assert hidden == 3 and shown == (f"--- Page 1 ---\nalpha\n\n--- Page 2 ---\n{index.UNREADABLE_PAGE}\n\n--- Page 3 ---\n{index.UNREADABLE_PAGE}\n\n"
+                                     f"--- Page 4 ---\n{index.VIEWER_PAGE}\n\n--- Page 5 ---\nbravo")
+    assert [(page, at, words.split()[0]) for page, at, _own, words in index.passages_of(shown)] == [(1, 15, "alpha"), (5, shown.index("bravo"), "bravo")]
+    assert index.shown_text(f"--- Page 1 ---\n{codes}") == index.shown_text(codes) == ("", 1) and index.shown_text(viewer) == ("", 1)
+    assert index.shown_text("\uf053\uf045\uf045 \uf041\uf044\uf044") == ("SEE ADD", 0)
+    status = lambda text="--- Page 1 ---\nx", hidden=0, **file: index.shown_status({"status": "ok", **file}, text, hidden)
+    assert (status(), status(hidden=1), status(status="ok_ocr", hidden=1), status(status="partial", hidden=1), status(text="", hidden=1)) == (
+        "ok", "partly_unreadable", "partly_unreadable", "partial", "ok")
+    assert (status(pdf_pages=3, scanned_pages=2), status(pdf_pages=3, scanned_pages=1), status(pdf_pages=9, scanned_pages=8),
+            status(pdf_pages=9, scanned_pages=8, extractor_version=2)) == ("ok", "partly_unreadable", "partly_unreadable", "ok")
+    served.put(A, ("a.pdf", text))
+    served.update()
+    assert served.find("WKH") == [] and index.connect(served.live).execute("SELECT status, chars FROM notice_files").fetchall() == [("partly_unreadable", len(shown))]
+
+
+def test_the_page_checks_are_those_of_the_job():
+    begin, end = "# What \\s is in the hosted server's rules;", "def _spaced("
+    source, mine = ((ROOT / "deploy/origin" / name).read_text() for name in ("sam-attachments/sync.py", "sam_attachments_index.py"))
+    rules = source[source.index(begin):source.index(end)].rstrip().replace("Counter(", "collections.Counter(")
+    assert rules in mine
