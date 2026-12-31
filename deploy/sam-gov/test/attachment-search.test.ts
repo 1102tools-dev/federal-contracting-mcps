@@ -81,18 +81,37 @@ test("across notices: a word with a symbol finds only itself, and leaves out onl
   assert.deepEqual(ids(await across("C++ C# .NET OASIS+ 50% R&D $5,000 lathe Python firm -F# -\"A+\" -bond", {archived: every})), [SIGNS]);
 });
 
+const unfilled = () => origin({}, {}, {filled: false});
+
+test("across notices: the table of words with symbols and the pages themselves give the same answers", async () => {
+  for (const [typed] of SYMBOLS) for (const more of [{}, {limit: 1}, {active: filters({naics_codes: ["333517"]}), archived: every}]) {
+    const {could_have: _, checked: __, ...table} = await across(typed, more), {could_have: ___, checked: ____, ...pages} = await across(typed, more, unfilled());
+    assert.deepEqual(table, pages, typed);
+  }
+  // With the table one search is made of the index, and without it a second one; words without symbols never ask for it.
+  const [table, pages, plain] = [origin(), unfilled(), origin()];
+  await across("C++ lathe", {}, table);
+  await across("C++ lathe", {}, pages);
+  await across("lathe -bond", {}, plain);
+  const searches = ({asked}: {asked: string[]}) => asked.filter(sql => sql.includes("eligible")).map(sql => sql.includes("symbol_words"));
+  assert.deepEqual([searches(table), searches(pages), searches(plain)], [[true], [true, false], [false]]);
+  // Only pages with C++ are looked at.
+  const {could_have, checked} = await across("C++");
+  assert.deepEqual([could_have, checked], [2, 2]);
+});
+
 test("across notices: when more pages could have a symbol than are read, the newest notices' are, and the answer has the numbers", async () => {
   const few = {checkedPages: {passing: 2, others: 0}};
-  const found = await across("C++", few);
+  const found = await across("C++", few, unfilled());
   assert.ok(found.checked === 2 && found.could_have > 2);
   assert.deepEqual([ids(found), found.notices[0].same_wording], [[MIXED], null]);
-  const all = await across("C++");
+  const all = await across("C++", {}, unfilled());
   assert.ok(all.checked === all.could_have && all.could_have === found.could_have);
   // With those of notices that do not pass the filters unread, how many share the wording is not known.
   const lathes = {active: filters({naics_codes: ["333517"]})};
-  assert.deepEqual((await across("C#", lathes)).notices.map(({same_wording}) => same_wording), [0]);
+  assert.deepEqual((await across("C#", lathes, unfilled())).notices.map(({same_wording}) => same_wording), [0]);
   // One whose C++ was not read for is not shown with it.
-  assert.deepEqual(ids(await across("lathe -C++", {checkedPages: {passing: 1, others: 0}})), [PLAIN]);
+  assert.deepEqual(ids(await across("lathe -C++", {checkedPages: {passing: 1, others: 0}}, unfilled())), [PLAIN]);
 });
 
 test("inside one notice: a word with a symbol counts, shows and leaves out only itself", async () => {

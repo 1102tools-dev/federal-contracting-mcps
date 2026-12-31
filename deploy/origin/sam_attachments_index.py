@@ -10,6 +10,8 @@ at any time: the next runs build it again. Nothing of it goes to Cloudflare.
   passages_fts  the words of every passage as written (whole words, no stems), as in the Grants.gov attachments index
   notice_files  every attachment of every notice, numbered as get_opportunity numbers them, with its text, if any
   notices       what each notice's bundle was when it was indexed (stamp)
+  symbol_words  the words with a symbol that touches them (C++, .NET, 50%), which passages_fts has without it (symbol_words)
+  symbols_left  the texts whose symbol words are not in there yet; until there are none, searches do without the table
 
 What decides whether a text is indexed again is the text itself (its hash), so a file that is read again, corrected or put
 back is followed by itself. The words are those get_opportunity shows (served_text), so offsets are the same. What the
@@ -19,7 +21,8 @@ Readers never wait for the writer: a new file is prepared beside the served one 
 build takes several runs, goes on where it stopped, and is served only once every notice is in it.
 
 By hand, as the account the job runs as: --check BUNDLES says how many texts were indexed before the reader's notes were left out
-and are still to be looked at, and --reindex-notes BUNDLES SYNC_LOCK does that (reindex_notes).
+and are still to be looked at, and --reindex-notes BUNDLES SYNC_LOCK does that (reindex_notes). --check-symbols BUNDLES and
+--fill-symbols BUNDLES SYNC_LOCK do the same for the texts whose symbol words are still to be added (fill_symbols).
 """
 import argparse
 import contextlib
@@ -36,6 +39,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import unicodedata
 import zlib
 from datetime import datetime, timezone
 from pathlib import Path
@@ -51,6 +55,12 @@ MIN_FREE_BYTES = 20 * 10**9
 COMMIT_NOTICES = 50
 COPY_BYTES = 32 * 1024 * 1024
 
+# Beside the layout, which stays as it is: code from before these tables reads and updates an index that has them, and one without them
+# gets them the first time it is updated.
+SYMBOLS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS symbol_words (word TEXT NOT NULL, passage INTEGER NOT NULL, PRIMARY KEY (word, passage)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS symbols_left (text INTEGER PRIMARY KEY);
+"""
 SCHEMA = f"""
 -- AUTOINCREMENT: the number of a text that is gone never names another one.
 CREATE TABLE texts (id INTEGER PRIMARY KEY AUTOINCREMENT, hash BLOB NOT NULL UNIQUE, chars INTEGER NOT NULL, passages INTEGER NOT NULL);
@@ -143,6 +153,54 @@ def _has_notes(words: str) -> bool:
     return any(notes.search(words) for notes in (_READER_NOTES, _SHEET, _NOTES_AFTER))
 
 
+# ---------- words with symbols ----------
+
+_WORD_RUN = re.compile(r"[^\W_]+")
+_SYMBOLS = re.compile(r"([+#%$@])\1*|&|(?<![^\W_])(?<!\.)\.(?=[^\W_])")  # of the dots, that of .NET and not that of example.net
+SYMBOL_WORD_CHARS, SYMBOL_RUN = 40, 8  # of a longer word or run of one symbol, its beginning
+PART_OF_NUMBER = " "  # after a word that is only part of a number: the 50% of 0.50%, the $5 of $5,000
+_DECIMALS, _THOUSANDS = re.compile(r"\d[.,]"), re.compile(r",\d{3}")
+_ACCENTED = re.compile("[\u00aa\u00ba\u00c0-\u02af\u0386-\u04ff\u1e00-\u1fff]")
+
+
+@functools.lru_cache(maxsize=None)
+def _plain(letter: str) -> str:
+    plain = unicodedata.normalize("NFD", letter)[0].lower()
+    return plain if len(plain) == 1 else letter
+
+
+def fold(text: str) -> str:
+    """_fold in sam-history/server.py: without case or accents."""
+    if text.isascii():
+        return text.lower()
+    return _ACCENTED.sub(lambda found: _plain(found[0]), text).lower()
+
+
+def symbol_words(text: str) -> set[str]:
+    """Each word of a passage that a symbol touches, with that symbol as often as it is there: "c++", ".net", "50%", "$5 " for $5,000
+    (PART_OF_NUMBER), "r&" and "&d" for R&D and R & D. For a search for one such word these say which passages have it; for a longer term, which to read
+    (_Term in sam-history/server.py, whose `key` is one of these)."""
+    text, found = fold(text), set()
+    for run in _SYMBOLS.finditer(text):
+        signs, end, start = run[0][:SYMBOL_RUN], run.start(), run.end()
+        if signs == "&":
+            while end and text[end - 1].isspace():
+                end -= 1
+            while start < len(text) and text[start].isspace():
+                start += 1
+        if signs != ".":
+            begin = end
+            while begin and text[begin - 1].isalnum():
+                begin -= 1
+            if begin < end:
+                part = begin > 1 and text[begin].isdigit() and _DECIMALS.match(text, begin - 2)
+                found.add(text[begin:min(end, begin + SYMBOL_WORD_CHARS)] + signs + (PART_OF_NUMBER if part else ""))
+        if word := _WORD_RUN.match(text, start):
+            part = word[0][-1].isdigit() and _THOUSANDS.match(text, word.end())
+            found.add(signs + word[0][:SYMBOL_WORD_CHARS] + (PART_OF_NUMBER if part else ""))
+    return found
+
+
 def _cut(text: str, start: int, end: int) -> int:
     """Where to end a passage that starts at start: at a blank line, a line's end or a space, late in it."""
     limit = start + PASSAGE_CHARS
@@ -223,7 +281,7 @@ def _copy(source: Path, target: Path) -> None:
 def _create(path: Path) -> None:
     with contextlib.closing(connect(path, write=True)) as db:
         db.execute("PRAGMA page_size = 8192")
-        db.executescript(f"BEGIN;{SCHEMA}INSERT INTO meta VALUES ('schema_version', '{SCHEMA_VERSION}');COMMIT;")
+        db.executescript(f"BEGIN;{SCHEMA}{SYMBOLS_SCHEMA}INSERT INTO meta VALUES ('schema_version', '{SCHEMA_VERSION}');COMMIT;")
 
 
 def _digest(text: str) -> bytes:
@@ -241,6 +299,13 @@ class _Writer:
         self.texts_added = self.texts_removed = 0
         # Texts numbered below notes_until were indexed with the reader's notes; reindex_notes has seen those up to notes_seen.
         self.db.execute("INSERT OR IGNORE INTO meta VALUES ('notes_until', ?), ('notes_seen', '0')", (str(self.next_text),))
+        # symbols_next is the first text not known to symbol_words. Texts from there on were added by code from before the table: all,
+        # when it is new, or those of the runs in which such code was put back.
+        self.db.executescript(f"BEGIN;{SYMBOLS_SCHEMA}COMMIT;")
+        known = self.db.execute("SELECT value FROM meta WHERE key = 'symbols_next'").fetchone()
+        self.db.execute("INSERT OR IGNORE INTO symbols_left SELECT id FROM texts WHERE id >= ?", (int(known[0]) if known else 0,))
+        self.db.execute("DELETE FROM symbols_left WHERE text NOT IN (SELECT id FROM texts)")
+        self.db.execute("INSERT OR REPLACE INTO meta VALUES ('symbols_next', ?)", (str(self.next_text),))
 
     def text_id(self, text: str) -> int:
         digest = _digest(text)
@@ -255,9 +320,20 @@ class _Writer:
             rowid = number * PER_TEXT + count - 1
             self.db.execute("INSERT INTO passages VALUES (?, ?, ?, ?, ?)", (rowid, page, at, own, pack(words)))
             self.db.execute("INSERT INTO passages_fts (rowid, text) VALUES (?, ?)", (rowid, words))
+            self._add_symbols(rowid, words)
         self.db.execute("INSERT INTO texts VALUES (?, ?, ?, ?)", (number, digest, units(text), count))
+        self.db.execute("INSERT OR REPLACE INTO meta VALUES ('symbols_next', ?)", (str(self.next_text),))
         self.texts_added += 1
         return number
+
+    def _add_symbols(self, passage: int, words: str) -> None:
+        self.db.executemany("INSERT OR IGNORE INTO symbol_words VALUES (?, ?)", [(word, passage) for word in sorted(symbol_words(words))])
+
+    def add_symbols(self, number: int) -> None:
+        """The symbol words of a text indexed without them."""
+        for passage, words in self.db.execute("SELECT id, text FROM passages_text WHERE id >= ? AND id < ?", (number * PER_TEXT, (number + 1) * PER_TEXT)):
+            self._add_symbols(passage, words)
+        self.db.execute("DELETE FROM symbols_left WHERE text = ?", (number,))
 
     def drop_unused(self, texts: set[int]) -> None:
         for number in texts:
@@ -267,6 +343,9 @@ class _Writer:
 
     def drop(self, number: int) -> None:
         among = (number * PER_TEXT, (number + 1) * PER_TEXT)
+        for passage, words in self.db.execute("SELECT id, text FROM passages_text WHERE id >= ? AND id < ?", among):
+            self.db.executemany("DELETE FROM symbol_words WHERE word = ? AND passage = ?", [(word, passage) for word in symbol_words(words)])
+        self.db.execute("DELETE FROM symbols_left WHERE text = ?", (number,))
         self.db.execute("INSERT INTO passages_fts (passages_fts, rowid, text) "
                         "SELECT 'delete', id, text FROM passages_text WHERE id >= ? AND id < ?", among)
         self.db.execute("DELETE FROM passages WHERE id >= ? AND id < ?", among)
@@ -528,14 +607,71 @@ def reindex_notes(bundles: Path, *, budget_s: float, stop: Callable[[], bool] = 
             f"{left} left to look at, {time.monotonic() - began:.0f} s"), left
 
 
+# ---------- symbol words of texts indexed before there was a table for them ----------
+
+FILL_PIECE = 200  # texts done between two pauses; nothing but the new table is written
+
+
+def symbols_left(path: Path) -> list[int]:
+    """The texts whose symbol words are still to be added, in order."""
+    with contextlib.closing(connect(path)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name = 'symbols_left'").fetchone():
+            return [number for number, in db.execute("SELECT id FROM texts ORDER BY id")]
+        known = int(dict(db.execute("SELECT key, value FROM meta")).get("symbols_next", 0))
+        return [number for number, in db.execute("SELECT id FROM texts WHERE id >= ? OR id IN (SELECT text FROM symbols_left) ORDER BY id", (known,))]
+
+
+def fill_symbols(bundles: Path, *, budget_s: float, stop: Callable[[], bool] = lambda: False) -> tuple[str, int]:
+    """Adds the symbol words of the texts that were indexed without them. Nothing else in the index changes. As reindex_notes otherwise:
+    the served index is replaced when the time is up or stop() says so, and the next call goes on from there. Not while the job runs."""
+    began = time.monotonic()
+    live, building = bundles.with_name(f"{NAME}.sqlite"), bundles.with_name(f"{NAME}.building")
+    if not _is_current(live):
+        raise OSError("there is no served index")
+    waiting = symbols_left(live)
+    if symbols_filled(live):
+        return "no text is left to fill", 0
+    _check_room(bundles, live.stat().st_size)
+    _discard(building)
+    _copy(live, building)
+    writer = _Writer(building)
+    done = 0
+    try:
+        while done < len(waiting) and time.monotonic() - began < budget_s and not stop():
+            writer.db.execute("BEGIN")
+            piece = waiting[done:done + FILL_PIECE]
+            for number in piece:
+                writer.add_symbols(number)
+            writer.db.execute("COMMIT")
+            done += len(piece)
+            time.sleep(REINDEX_PAUSE_SECONDS)
+        # Of texts that code from before the table removed.
+        writer.db.execute("DELETE FROM symbol_words WHERE passage >> 16 NOT IN (SELECT id FROM texts)")
+        rows, = writer.db.execute("SELECT count(*) FROM symbol_words").fetchone()
+        writer.finish()
+    finally:
+        writer.db.close()
+    _serve(building, live)
+    left = len(waiting) - done
+    return f"symbol words of {done} texts added, {rows} in all, {left} texts left, {live.stat().st_size / 1e6:.0f} MB, {time.monotonic() - began:.0f} s", left
+
+
+def symbols_filled(path: Path) -> bool:
+    """Whether searches use the table: _symbols_filled in sam-history/server.py."""
+    with contextlib.closing(connect(path)) as db:
+        known = dict(db.execute("SELECT key, value FROM meta")).get("symbols_next")
+        last = db.execute("SELECT max(seq) FROM sqlite_sequence WHERE name = 'texts'").fetchone()[0] or 0
+        return known is not None and int(known) > last and not db.execute("SELECT 1 FROM symbols_left LIMIT 1").fetchone()
+
+
 def _loads_running() -> list[str]:
     listed = subprocess.run(["systemctl", "list-units", "--no-legend", "--plain", "--no-pager", "--state=active,activating,deactivating,reloading", *LOADS],
                             capture_output=True, text=True, timeout=20, check=True)
     return [line.split()[0] for line in listed.stdout.splitlines() if line.strip()]
 
 
-def _reindex_by_hand(bundles: Path, lock_path: Path) -> int:
-    """All of it, in rounds of REINDEX_BUDGET_SECONDS. Refuses to begin while a load runs; one that begins meanwhile is waited for."""
+def _by_hand(work: Callable[..., tuple[str, int]], bundles: Path, lock_path: Path) -> int:
+    """All of reindex_notes or fill_symbols, in rounds of REINDEX_BUDGET_SECONDS. Refuses to begin while a load runs; one that begins meanwhile is waited for."""
     if hasattr(os, "sched_setaffinity"):
         os.sched_setaffinity(0, SMALL_CORES)
     os.nice(10)
@@ -561,7 +697,7 @@ def _reindex_by_hand(bundles: Path, lock_path: Path) -> int:
             except BlockingIOError:
                 print("not started: the attachments job is running", flush=True)
                 return 3
-            line, left = reindex_notes(bundles, budget_s=REINDEX_BUDGET_SECONDS, stop=stop)
+            line, left = work(bundles, budget_s=REINDEX_BUDGET_SECONDS, stop=stop)
         print(line, flush=True)
         if stopped or not left:
             return 0 if not left else 3
@@ -572,12 +708,14 @@ def _reindex_by_hand(bundles: Path, lock_path: Path) -> int:
 
 
 def main(args: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="The search index over SAM.gov attachments: texts indexed with the reader's own notes.")
+    parser = argparse.ArgumentParser(description="The search index over SAM.gov attachments: what texts indexed by older code still need.")
     what = parser.add_mutually_exclusive_group(required=True)
     what.add_argument("--check", action="store_true", help="say how many texts are still to be looked at; writes nothing. Exit 0: none, 3: some")
     what.add_argument("--reindex-notes", action="store_true", help="index those with notes again. Can be stopped and started again. Exit 0: all done, 3: not started or not finished")
+    what.add_argument("--check-symbols", action="store_true", help="say how many texts' symbol words are still to be added; writes nothing. Exit 0: none, 3: some")
+    what.add_argument("--fill-symbols", action="store_true", help="add them. Can be stopped and started again. Exit 0: all done, 3: not started or not finished")
     parser.add_argument("bundles", type=Path, help="the served bundles, with the index beside them (SERVING_DB in sam-attachments/sync.py)")
-    parser.add_argument("lock", type=Path, nargs="?", help="the attachments job's sync.lock; --reindex-notes needs it")
+    parser.add_argument("lock", type=Path, nargs="?", help="the attachments job's sync.lock; --reindex-notes and --fill-symbols need it")
     asked = parser.parse_args(args)
     live = asked.bundles.with_name(f"{NAME}.sqlite")
     if not asked.bundles.is_file() or not live.is_file():
@@ -586,9 +724,13 @@ def main(args: list[str] | None = None) -> int:
         left = len(notes_left(live))
         print(f"{left} texts left to look at")
         return 3 if left else 0
+    if asked.check_symbols:
+        filled = symbols_filled(live)
+        print(f"{len(symbols_left(live))} texts left to fill; searches {'use' if filled else 'do not use'} the table")
+        return 0 if filled else 3
     if asked.lock is None or not asked.lock.is_file():
-        parser.error("--reindex-notes needs the job's sync.lock")
-    return _reindex_by_hand(asked.bundles, asked.lock)
+        parser.error(f"{'--fill-symbols' if asked.fill_symbols else '--reindex-notes'} needs the job's sync.lock")
+    return _by_hand(fill_symbols if asked.fill_symbols else reindex_notes, asked.bundles, asked.lock)
 
 
 if __name__ == "__main__":

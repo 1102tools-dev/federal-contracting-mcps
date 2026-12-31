@@ -524,34 +524,43 @@ const CUT = "[1102tools:cut]";
 const text = (id: string) => `${id} >> ${PER_TEXT_BITS}`;
 
 /** The texts that have every word and none to leave out. */
-function wantedSql(terms: Terms, within = ""): {sql: string; params: unknown[]} {
+function wantedSql(terms: Terms, within = "", when = ""): {sql: string; params: unknown[]} {
   const has = (match: string) => `passages_fts MATCH ${match}${within}`;
   return {
-    sql: `SELECT t FROM (SELECT DISTINCT j.key, ${text("passages_fts.rowid")} AS t FROM json_each(?) j CROSS JOIN passages_fts WHERE ${has("j.value")}) GROUP BY t HAVING count(*) = ${terms.words.length}${terms.without?.match ? ` EXCEPT SELECT ${text("rowid")} FROM passages_fts WHERE ${has("?")}` : ""}`,
+    sql: `SELECT t FROM (SELECT DISTINCT j.key, ${text("passages_fts.rowid")} AS t FROM json_each(?) j CROSS JOIN passages_fts WHERE ${has("j.value")}${when}) GROUP BY t HAVING count(*) = ${terms.words.length}${terms.without?.match ? ` EXCEPT SELECT ${text("rowid")} FROM passages_fts WHERE ${has("?")}` : ""}`,
     params: [JSON.stringify(terms.words.map(({match}) => match)), ...(terms.without?.match ? [terms.without.match] : [])],
   };
 }
 
-/** wantedSql where some words have symbols, as steps of a WITH: `bare` texts have the words without them, `looked` is which pages have
- * which as typed (exact_words in the server), and `wanted` as above. The pages looked at are all, or with `newest`, a step
- * that dates the texts of notices that pass the filters, as many as CHECKED says. */
-function symbolSteps(terms: Terms, {within = "", newest, checked = CHECKED}: {within?: string; newest?: {sql: string; params: unknown[]}; checked?: typeof CHECKED} = {}) {
-  const bare = wantedSql(terms, within);
-  const signed = terms.words.filter(({symbols}) => symbols), out = terms.without?.symbols ?? [];
+/** wantedSql where some words have symbols, as steps of a WITH: `looked` is which pages have which as typed (exact_words in the
+ * server), and `wanted` as above. With `table`, the pages looked at come from the index's table of words with symbols: they are few,
+ * and for a term of one word (C++) need not be read. An index may not have it for every text yet, and it does not cover every term: then `ready` is not yes, the steps
+ * come out empty at once, and the search is made again without `table`. Those pages come from the words without their symbols: all, or with `newest`, a
+ * step that dates the texts of notices that pass the filters, as many as CHECKED says. */
+function symbolSteps(terms: Terms, table: boolean, {texts, newest, checked = CHECKED}: {texts?: string; newest?: {sql: string; params: unknown[]}; checked?: typeof CHECKED} = {}) {
+  const signed = terms.words.filter(({symbols}) => symbols), out = terms.without?.symbols ?? [], less = terms.without?.match;
+  const within = texts ? ` AND ${text("passages_fts.rowid")} IN (SELECT t FROM ${texts})` : "";
+  const hows = [signed, out].map(all => JSON.stringify(all.map(({how}) => how)));
+  // The table's own pages need no other search for the word; the others are of texts that have all the words.
+  const bareTerms = table ? {...terms, words: terms.words.filter(({symbols}) => !symbols)} : terms;
+  const bare = bareTerms.words.length ? wantedSql(bareTerms, within, table ? ` AND ${READY}` : "") : undefined;
+  const lessLater = !bare && less;
+  const dated = newest ? ` LEFT JOIN recent r ON r.t = ${text("f.id")}` : "";
   // Read once for all of them, since each step read is copied (see acrossNotices).
   const each = [...signed.map((_, i) => `max(has & ${2 << i}) > 0`), ...(out.length ? ["max(has & 1) = 0"] : [])].join(" AND ");
   return {
-    sql: `bare(t) AS MATERIALIZED (${bare.sql}),${newest ? newest.sql : ""}
-      candidates(id, passes, k, others) AS MATERIALIZED (${newest ? `SELECT f.id, r.t IS NOT NULL, row_number() OVER (ORDER BY r.t IS NULL, r.d DESC, f.id), sum(r.t IS NULL) OVER () FROM` : "SELECT id, 1, 1, 0 FROM"}
-        (SELECT rowid AS id FROM passages_fts WHERE passages_fts MATCH ? AND ${text("rowid")} IN (SELECT t FROM bare)) f${newest ? ` LEFT JOIN recent r ON r.t = ${text("f.id")}` : ""}),
-      looked(id, t, has) AS MATERIALIZED (SELECT p.id, ${text("p.id")}, exact_words(p.packed, ?, ?) FROM candidates c CROSS JOIN passages p ON p.id = c.id${newest ? " WHERE c.k <= CASE WHEN c.passes THEN ? WHEN c.others <= ? THEN c.k ELSE 0 END" : ""}),
-      wanted(t) AS MATERIALIZED (${signed.length ? `SELECT t FROM looked GROUP BY t HAVING ${each}` : "SELECT t FROM bare EXCEPT SELECT t FROM looked WHERE has & 1"})`,
-    params: [...bare.params, ...(newest?.params ?? []), anyOf([...signed, ...out].map(({match}) => match)), JSON.stringify(signed.map(({how}) => how)), JSON.stringify(out.map(({how}) => how)),
-      ...(newest ? [checked.passing, checked.others] : [])],
-    /** A page that has every one of them, or nothing to add when none has to be there. */
-    has: (id: string) => (signed.length ? ` AND ${id} IN (SELECT id FROM looked WHERE has >= ${2 ** (signed.length + 1) - 2})` : ""),
+    sql: `${table ? "ready(keys) AS MATERIALIZED (SELECT symbol_keys(?, ?))," : ""}${bare ? `bare(t) AS MATERIALIZED (${bare.sql}),` : ""}${newest ? newest.sql : ""}
+      candidates(id, known, unread, passes, k, others) AS MATERIALIZED (${newest ? `SELECT f.id, f.known, f.unread, r.t IS NOT NULL, row_number() OVER (ORDER BY r.t IS NULL, r.d DESC, f.id), sum(r.t IS NULL) OVER () FROM` : "SELECT id, known, unread, 1, 1, 0 FROM"}
+        (${table ? `SELECT s.passage AS id, sum(DISTINCT CASE WHEN j.value ->> 3 THEN j.value ->> 2 ELSE 0 END) AS known, max(NOT j.value ->> 3) AS unread FROM ready CROSS JOIN json_each(ready.keys) j CROSS JOIN symbol_words s WHERE s.word >= (j.value ->> 0) AND s.word <= (j.value ->> 1)${bare ? ` AND ${text("s.passage")} IN (SELECT t FROM bare)` : ""}${texts ? ` AND ${text("s.passage")} IN (SELECT t FROM ${texts})` : ""} GROUP BY 1`
+          : `SELECT rowid AS id, 0 AS known, 1 AS unread FROM passages_fts WHERE passages_fts MATCH ? AND ${text("rowid")} IN (SELECT t FROM bare)`}) f${dated}),
+      looked(id, t, has) AS MATERIALIZED (SELECT c.id, ${text("c.id")}, CASE WHEN c.unread THEN exact_words((SELECT p.packed FROM passages p WHERE p.id = c.id), ?, ?) ELSE c.known END FROM candidates c${newest ? " WHERE c.k <= CASE WHEN c.passes THEN ? WHEN c.others <= ? THEN c.k ELSE 0 END" : ""}),
+      wanted(t) AS MATERIALIZED (${signed.length ? `SELECT t FROM looked GROUP BY t HAVING ${each}${lessLater ? ` EXCEPT SELECT ${text("rowid")} FROM passages_fts WHERE passages_fts MATCH ?` : ""}` : "SELECT t FROM bare EXCEPT SELECT t FROM looked WHERE has & 1"})`,
+    params: [...(table ? hows : []), ...(bare?.params ?? []), ...(newest?.params ?? []), ...(table ? [] : [anyOf([...signed, ...out].map(({match}) => match))]), ...hows,
+      ...(newest ? [checked.passing, checked.others] : []), ...(lessLater ? [lessLater] : [])],
   };
 }
+/** Of the steps above. Asked before the words are searched for, so that next to nothing is read when it is not. */
+const READY = "(SELECT keys IS NOT NULL FROM ready)";
 
 /** How notices are ranked. Measured on 50 questions over 11,430 notices (December 2026). */
 const RANKING = {
@@ -604,6 +613,10 @@ export async function acrossNotices(db: Database | undefined, asked: {terms: Ter
   const signed = terms.words.some(({symbols}) => symbols);
   const steps = signed || Boolean(terms.without?.symbols.length);
   const hows = JSON.stringify(terms.words.map(({how}) => how));
+  // The pages with all of them, for which the other words are searched for in the index.
+  const unsigned = terms.words.filter(({symbols}) => !symbols).map(({match}) => match);
+  const everyExact = `SELECT id FROM looked WHERE has >= ${2 ** (terms.words.length - unsigned.length + 1) - 2}${unsigned.length ? " AND id IN (SELECT rowid FROM passages_fts WHERE passages_fts MATCH ?)" : ""}`;
+  const everyParams = unsigned.length ? [allOf(unsigned)] : [];
   const wanted = wantedSql(terms);
   const lists = [
     ...(active ? [{table: "opportunities", archived: 0, ...active}] : []),
@@ -625,69 +638,81 @@ export async function acrossNotices(db: Database | undefined, asked: {terms: Ter
   // new versions refuse a query that comes to 1,000 tables that way: so each is read as seldom as can be, and the words are one
   // list (json_each), not a step each.
   //   t text, n notice, d posted, a archived, r its row, s how well the words match, w wording, v score
-  const passing = `eligible(n, d, a, r) AS MATERIALIZED (${eligible.join(" UNION ALL ")}),`, passingParams = lists.flatMap(({params}) => params);
-  const exact = steps ? symbolSteps(terms, {checked: checkedPages, newest: {params: passingParams, sql: `
-      ${passing}
-      recent(t, d) AS MATERIALIZED (SELECT nf.text_id, max(e.d) FROM eligible e CROSS JOIN notice_files nf ON nf.notice_id = e.n WHERE nf.text_id IS NOT NULL GROUP BY 1),`}}) : undefined;
-  const {passing: passes, others} = checkedPages;
-  const everyExact = exact?.has("rowid") ?? "";
-  const search = `
-    WITH ${exact ? `${exact.sql},` : `wanted(t) AS MATERIALIZED (${wanted.sql}),
-      ${passing}`}
-      own(t, n, d, a, r) AS MATERIALIZED (SELECT DISTINCT nf.text_id, e.n, e.d, e.a, e.r FROM eligible e CROSS JOIN notice_files nf ON nf.notice_id = e.n WHERE +nf.text_id IN (SELECT t FROM wanted)),
-      mine(t) AS MATERIALIZED (SELECT DISTINCT t FROM own),
-      matched(n, d, a, r) AS MATERIALIZED (SELECT DISTINCT n, d, a, r FROM own),
-      size(ranks) AS MATERIALIZED (SELECT count(id) <= ? FROM (SELECT rowid AS id FROM passages_fts WHERE passages_fts MATCH ? AND ${text("rowid")} IN (SELECT t FROM mine)${everyExact} LIMIT ?)),
+  const passingParams = lists.flatMap(({params}) => params);
+  const searchFor = (table: boolean): {sql: string; params: unknown[]} => {
+    const passing = `eligible(n, d, a, r) AS MATERIALIZED (${eligible.join(" UNION ALL ")}),`;
+    const exact = steps ? symbolSteps(terms, table, {checked: checkedPages, newest: {params: passingParams, sql: `
+        ${passing}
+        recent(t, d) AS MATERIALIZED (SELECT nf.text_id, max(e.d) FROM eligible e CROSS JOIN notice_files nf ON nf.notice_id = e.n WHERE nf.text_id IS NOT NULL GROUP BY 1),`}}) : undefined;
+    const sql = `
+      WITH ${exact ? `${exact.sql},` : `wanted(t) AS MATERIALIZED (${wanted.sql}),
+        ${passing}`}
+        own(t, n, d, a, r) AS MATERIALIZED (SELECT DISTINCT nf.text_id, e.n, e.d, e.a, e.r FROM eligible e CROSS JOIN notice_files nf ON nf.notice_id = e.n WHERE +nf.text_id IN (SELECT t FROM wanted)),
+        mine(t) AS MATERIALIZED (SELECT DISTINCT t FROM own),
+        matched(n, d, a, r) AS MATERIALIZED (SELECT DISTINCT n, d, a, r FROM own),
+        size(ranks) AS MATERIALIZED (SELECT count(id) <= ? FROM (${signed ? `SELECT id FROM (${everyExact}) WHERE ${text("id")} IN (SELECT t FROM mine)`
+          : `SELECT rowid AS id FROM passages_fts WHERE passages_fts MATCH ? AND ${text("rowid")} IN (SELECT t FROM mine)`} LIMIT ?)),
 
-      ${signed ? `rated(id, r) AS MATERIALIZED (SELECT p.id, exact_rank(p.packed, ?, ${R.near}) FROM (SELECT rowid AS id FROM passages_fts
-        WHERE passages_fts MATCH ? AND (SELECT ranks FROM size)${terms.without?.symbols.length ? ` AND ${text("rowid")} IN (SELECT t FROM wanted)` : ""}${everyExact}) h CROSS JOIN passages p ON p.id = h.id),
-      hits(id, t, s, m, near) AS MATERIALIZED (SELECT id, ${text("id")}, r ->> 0, ${text("id")} IN (SELECT t FROM mine), r ->> 1 FROM rated),` : `hits(id, t, s, m) AS MATERIALIZED (SELECT rowid, ${text("rowid")}, -bm25(passages_fts), ${text("rowid")} IN (SELECT t FROM mine) FROM passages_fts
-        WHERE passages_fts MATCH ? AND (SELECT ranks FROM size) AND ${text("rowid")} IN (SELECT t FROM wanted)),
-      close(id) AS MATERIALIZED (${several ? "SELECT rowid FROM passages_fts WHERE passages_fts MATCH ? AND (SELECT ranks FROM size)" : "SELECT 0 WHERE 0"}),`}
-      placed(id, t, s, m, near, pages, k) AS MATERIALIZED (SELECT id, t, s, m, near, count(id) OVER (PARTITION BY t), row_number() OVER (PARTITION BY t ORDER BY near DESC, s DESC, id)
-        FROM (SELECT id, t, s, m, ${signed ? "near" : several ? "id IN (SELECT id FROM close)" : "1"} AS near FROM hits)),
-      picked(id, t, s, m, near, pages) AS MATERIALIZED (SELECT id, t, s / max(CASE WHEN m THEN s END) OVER (), m, near, pages
-        FROM (SELECT id, t, s, m, near, pages FROM placed WHERE k <= ${R.perText} ORDER BY m DESC, k, s DESC LIMIT ?)),
+        ${signed ? `rated(id, r) AS MATERIALIZED (SELECT p.id, exact_rank(p.packed, ?, ${R.near}) FROM (SELECT id FROM (${everyExact})
+          WHERE (SELECT ranks FROM size)${terms.without ? ` AND ${text("id")} IN (SELECT t FROM wanted)` : ""}) h CROSS JOIN passages p ON p.id = h.id),
+        hits(id, t, s, m, near) AS MATERIALIZED (SELECT id, ${text("id")}, r ->> 0, ${text("id")} IN (SELECT t FROM mine), r ->> 1 FROM rated),` : `hits(id, t, s, m) AS MATERIALIZED (SELECT rowid, ${text("rowid")}, -bm25(passages_fts), ${text("rowid")} IN (SELECT t FROM mine) FROM passages_fts
+          WHERE passages_fts MATCH ? AND (SELECT ranks FROM size) AND ${text("rowid")} IN (SELECT t FROM wanted)),
+        close(id) AS MATERIALIZED (${several ? "SELECT rowid FROM passages_fts WHERE passages_fts MATCH ? AND (SELECT ranks FROM size)" : "SELECT 0 WHERE 0"}),`}
+        placed(id, t, s, m, near, pages, k) AS MATERIALIZED (SELECT id, t, s, m, near, count(id) OVER (PARTITION BY t), row_number() OVER (PARTITION BY t ORDER BY near DESC, s DESC, id)
+          FROM (SELECT id, t, s, m, ${signed ? "near" : several ? "id IN (SELECT id FROM close)" : "1"} AS near FROM hits)),
+        picked(id, t, s, m, near, pages) AS MATERIALIZED (SELECT id, t, s / max(CASE WHEN m THEN s END) OVER (), m, near, pages
+          FROM (SELECT id, t, s, m, near, pages FROM placed WHERE k <= ${R.perText} ORDER BY m DESC, k, s DESC LIMIT ?)),
 
-      worded(id, t, s, m, near, pages, w) AS MATERIALIZED (${signed ? `SELECT p.*, wording(exact_snippet(q.packed, ?, '${OPEN_MARK}', '${CLOSE_MARK}', '', ${R.words})) FROM picked p CROSS JOIN passages q ON q.id = p.id`
-        : `SELECT p.*, wording(snippet(passages_fts, 0, '${OPEN_MARK}', '${CLOSE_MARK}', '', ${R.words})) FROM picked p CROSS JOIN passages_fts ON passages_fts.rowid = p.id WHERE passages_fts MATCH ?`}),
-      keyed(id, t, s, m, near, pages, aside, w) AS MATERIALIZED (SELECT o.id, o.t, o.s, o.m, o.near, o.pages, o.w LIKE 'x%', substr(o.w, j.value, 12) FROM worded o CROSS JOIN json_each('[2,14,26]') j WHERE length(o.w) > j.value),
-      spread(w, notices) AS MATERIALIZED (SELECT w, count(DISTINCT nf.notice_id) FROM keyed k CROSS JOIN notice_files nf ON nf.text_id = k.t GROUP BY w),
-      common(id, t, s, m, near, pages, aside, w, notices) AS MATERIALIZED (SELECT k.*, max(p.notices) OVER (PARTITION BY k.id) FROM keyed k CROSS JOIN spread p ON p.w = k.w),
-      weighed(id, t, w, v, notices) AS MATERIALIZED (SELECT c.id, c.t, c.w, (c.s * CASE WHEN c.near THEN 1 ELSE ${R.far} END + ${R.share} * sqrt(c.pages * 1.0 / (x.passages + 3)))
-        * CASE WHEN c.notices > ${R.common} THEN sqrt(${R.common} * 1.0 / c.notices) ELSE 1 END * CASE WHEN c.aside THEN ${R.aside} ELSE 1 END, c.notices FROM common c CROSS JOIN texts x ON x.id = c.t WHERE c.m),
+        worded(id, t, s, m, near, pages, w) AS MATERIALIZED (${signed ? `SELECT p.*, wording(exact_snippet(q.packed, ?, '${OPEN_MARK}', '${CLOSE_MARK}', '', ${R.words})) FROM picked p CROSS JOIN passages q ON q.id = p.id`
+          : `SELECT p.*, wording(snippet(passages_fts, 0, '${OPEN_MARK}', '${CLOSE_MARK}', '', ${R.words})) FROM picked p CROSS JOIN passages_fts ON passages_fts.rowid = p.id WHERE passages_fts MATCH ?`}),
+        keyed(id, t, s, m, near, pages, aside, w) AS MATERIALIZED (SELECT o.id, o.t, o.s, o.m, o.near, o.pages, o.w LIKE 'x%', substr(o.w, j.value, 12) FROM worded o CROSS JOIN json_each('[2,14,26]') j WHERE length(o.w) > j.value),
+        spread(w, notices) AS MATERIALIZED (SELECT w, count(DISTINCT nf.notice_id) FROM keyed k CROSS JOIN notice_files nf ON nf.text_id = k.t GROUP BY w),
+        common(id, t, s, m, near, pages, aside, w, notices) AS MATERIALIZED (SELECT k.*, max(p.notices) OVER (PARTITION BY k.id) FROM keyed k CROSS JOIN spread p ON p.w = k.w),
+        weighed(id, t, w, v, notices) AS MATERIALIZED (SELECT c.id, c.t, c.w, (c.s * CASE WHEN c.near THEN 1 ELSE ${R.far} END + ${R.share} * sqrt(c.pages * 1.0 / (x.passages + 3)))
+          * CASE WHEN c.notices > ${R.common} THEN sqrt(${R.common} * 1.0 / c.notices) ELSE 1 END * CASE WHEN c.aside THEN ${R.aside} ELSE 1 END, c.notices FROM common c CROSS JOIN texts x ON x.id = c.t WHERE c.m),
 
-      said(n, title, extra) AS MATERIALIZED (SELECT n, title, ${R.title} * title + ${R.described} * described
-        FROM (SELECT m.n, sum(f.title) * 1.0 / ${matches.length} AS title, sum(NOT f.title) * 1.0 / ${matches.length} AS described FROM (${said.join(" UNION ALL ")}) f CROSS JOIN matched m ON m.r = +f.r AND m.a = +f.a WHERE (SELECT ranks FROM size)${saidExact} GROUP BY m.n)),
-      about(n, d, a, title, extra) AS MATERIALIZED (SELECT m.n, m.d, m.a, coalesce(s.title, 0), coalesce(s.extra, 0) FROM matched m LEFT JOIN said s ON s.n = m.n),
-      claimed(n, id, v, notices, taken) AS MATERIALIZED (SELECT n, id, v, notices, n <> first_value(n) OVER (PARTITION BY w ORDER BY v DESC, d DESC, n)
-        FROM (SELECT o.n, w.id, w.w, w.v + b.extra AS v, w.notices, b.d FROM weighed w CROSS JOIN own o ON o.t = w.t CROSS JOIN about b ON b.n = o.n)),
-      shown(n, id, v, notices, taken, k) AS MATERIALIZED (SELECT n, id, v, notices, max(taken), row_number() OVER (PARTITION BY n ORDER BY max(taken), v DESC, id) FROM claimed GROUP BY n, id),
+        said(n, title, extra) AS MATERIALIZED (SELECT n, title, ${R.title} * title + ${R.described} * described
+          FROM (SELECT m.n, sum(f.title) * 1.0 / ${matches.length} AS title, sum(NOT f.title) * 1.0 / ${matches.length} AS described FROM (${said.join(" UNION ALL ")}) f CROSS JOIN matched m ON m.r = +f.r AND m.a = +f.a WHERE (SELECT ranks FROM size)${saidExact} GROUP BY m.n)),
+        about(n, d, a, title, extra) AS MATERIALIZED (SELECT m.n, m.d, m.a, coalesce(s.title, 0), coalesce(s.extra, 0) FROM matched m LEFT JOIN said s ON s.n = m.n),
+        claimed(n, id, v, notices, taken) AS MATERIALIZED (SELECT n, id, v, notices, n <> first_value(n) OVER (PARTITION BY w ORDER BY v DESC, d DESC, n)
+          FROM (SELECT o.n, w.id, w.w, w.v + b.extra AS v, w.notices, b.d FROM weighed w CROSS JOIN own o ON o.t = w.t CROSS JOIN about b ON b.n = o.n)),
+        shown(n, id, v, notices, taken, k) AS MATERIALIZED (SELECT n, id, v, notices, max(taken), row_number() OVER (PARTITION BY n ORDER BY max(taken), v DESC, id) FROM claimed GROUP BY n, id),
 
-      together(n) AS MATERIALIZED (SELECT DISTINCT n FROM own WHERE t IN (SELECT t FROM placed)),
-      scored(n, d, a, id, v, taken, notices, apart, far) AS MATERIALIZED (SELECT n, d, a, id, v, taken, notices, apart, apart AND title < ${R.titleForApart} FROM (
-        SELECT b.n, b.d, b.a, b.title, s.id, coalesce(s.v, b.extra + ${R.uncompared}) AS v, s.taken, s.notices, (SELECT ranks FROM size) AND b.n NOT IN (SELECT n FROM together) AS apart
-        FROM about b LEFT JOIN shown s ON s.n = b.n AND s.k = 1)),
-      -- Where nothing was compared, a notice is a repeat when each of its files is in one listed before it.
-      filed(n, d, a, id, v, taken, notices, apart, far, k) AS MATERIALIZED (SELECT s.*, row_number() OVER (PARTITION BY o.t ORDER BY s.far, s.v DESC, s.d DESC, s.n) FROM scored s CROSS JOIN own o ON o.n = s.n),
-      ranked(n, d, a, id, v, repeated, notices, apart, far) AS MATERIALIZED (SELECT n, d, a, id, v, NOT far AND coalesce(taken, min(k) > 1), notices, apart, far FROM filed GROUP BY n),
-      listed(place, n, a, id, repeated, notices, apart, far, total, repeats, left_out) AS MATERIALIZED (SELECT row_number() OVER (ORDER BY far, repeated, v DESC, d DESC, n), n, a, id, repeated, notices, apart, far,
-        sum(NOT far) OVER (), sum(repeated) OVER (), sum(far) OVER () FROM ranked)
-    SELECT place, n AS notice_id, a AS archived, id, repeated, notices, apart, far, total, repeats, left_out, (SELECT ranks FROM size) AS ranks${exact ? `, (SELECT count(t) > 0 FROM wanted) AS elsewhere,
-      (SELECT json_array(coalesce(sum(passes), 0), coalesce(sum(passes AND k <= ${passes}), 0), coalesce(max(others) > ${others}, 0)) FROM candidates) AS looked_at
-    FROM (SELECT 1) LEFT JOIN listed ON` : `
-    FROM listed WHERE`} place = 1 OR (place > ? AND place <= ?) ORDER BY place`;
-  const params = [...(exact?.params ?? [...wanted.params, ...passingParams]), rankedPages, all, rankedPages + 1,
-    ...(signed ? [hows, all] : [all, ...(several ? [`NEAR(${matches.join(" ")}, ${R.near})`] : [])]), comparedPages, signed ? hows : any,
-    ...said.map(() => JSON.stringify(signed ? terms.words.map(({match, symbols, how}) => [match, symbols ? JSON.stringify([how]) : null]) : matches)), offset, offset + limit];
+        together(n) AS MATERIALIZED (SELECT DISTINCT n FROM own WHERE t IN (SELECT t FROM placed)),
+        scored(n, d, a, id, v, taken, notices, apart, far) AS MATERIALIZED (SELECT n, d, a, id, v, taken, notices, apart, apart AND title < ${R.titleForApart} FROM (
+          SELECT b.n, b.d, b.a, b.title, s.id, coalesce(s.v, b.extra + ${R.uncompared}) AS v, s.taken, s.notices, (SELECT ranks FROM size) AND b.n NOT IN (SELECT n FROM together) AS apart
+          FROM about b LEFT JOIN shown s ON s.n = b.n AND s.k = 1)),
+        -- Where nothing was compared, a notice is a repeat when each of its files is in one listed before it.
+        filed(n, d, a, id, v, taken, notices, apart, far, k) AS MATERIALIZED (SELECT s.*, row_number() OVER (PARTITION BY o.t ORDER BY s.far, s.v DESC, s.d DESC, s.n) FROM scored s CROSS JOIN own o ON o.n = s.n),
+        ranked(n, d, a, id, v, repeated, notices, apart, far) AS MATERIALIZED (SELECT n, d, a, id, v, NOT far AND coalesce(taken, min(k) > 1), notices, apart, far FROM filed GROUP BY n),
+        listed(place, n, a, id, repeated, notices, apart, far, total, repeats, left_out) AS MATERIALIZED (SELECT row_number() OVER (ORDER BY far, repeated, v DESC, d DESC, n), n, a, id, repeated, notices, apart, far,
+          sum(NOT far) OVER (), sum(repeated) OVER (), sum(far) OVER () FROM ranked)
+      SELECT place, n AS notice_id, a AS archived, id, repeated, notices, apart, far, total, repeats, left_out, (SELECT ranks FROM size) AS ranks${exact ? `, (SELECT count(t) > 0 FROM wanted) AS elsewhere,
+        (SELECT json_array(coalesce(sum(passes), 0), coalesce(sum(passes AND k <= ${checkedPages.passing}), 0), coalesce(max(others) > ${checkedPages.others}, 0)) FROM candidates) AS looked_at${table ? `, ${READY} AS ready` : ""}
+      FROM (SELECT 1) LEFT JOIN listed ON` : `
+      FROM listed WHERE`} place = 1 OR (place > ? AND place <= ?) ORDER BY place`;
+    const params = [...(exact?.params ?? [...wanted.params, ...passingParams]), rankedPages, ...(signed ? everyParams : [all]), rankedPages + 1,
+      ...(signed ? [hows, ...everyParams] : [all, ...(several ? [`NEAR(${matches.join(" ")}, ${R.near})`] : [])]), comparedPages, signed ? hows : any,
+      ...said.map(() => JSON.stringify(signed ? terms.words.map(({match, symbols, how}) => [match, symbols ? JSON.stringify([how]) : null]) : matches)), offset, offset + limit];
+    return {sql, params};
+  };
 
   return attempt(db, async db => {
-    const [meta, {results: rows}] = await db.batch!([db.prepare(META).bind(), db.prepare(search).bind(...params)]);
+    let table = steps;
+    const ask = () => {
+      const {sql, params} = searchFor(table);
+      return db.batch!([db.prepare(META).bind(), db.prepare(sql).bind(...params)]);
+    };
+    let [meta, {results: rows}] = await ask();
+    if (table && !rows[0]?.ready) {
+      table = false;
+      [meta, {results: rows}] = await ask();
+    }
     const index_updated_at = updatedAt(meta.results);
     // The first of all comes with every page of results, for the totals; those left out have their place after the others.
     const [first] = rows;
     const [could_have, checked, others]: number[] = first?.looked_at ? JSON.parse(first.looked_at) : [0, 0, 0];
-    if (exact && first.place === null) {
+    if (steps && first.place === null) {
       return {index_updated_at, total: 0, repeats: 0, apart_left_out: 0, order: "best", elsewhere: Boolean(first.elsewhere), could_have, checked, notices: []};
     }
     if (!first) {
@@ -698,13 +723,13 @@ export async function acrossNotices(db: Database | undefined, asked: {terms: Ter
     const results = rows.filter(({place, far}) => place > offset && place <= offset + limit && !far);
     if (!results.length) return {...answer, notices: []};
 
-    const within = ` AND ${text("passages_fts.rowid")} IN (SELECT t FROM listed)`;
-    const again = steps ? symbolSteps(terms, {within}) : {params: wantedSql(terms, within).params, sql: `wanted(t) AS MATERIALIZED (${wantedSql(terms, within).sql})`};
+    const plain = wantedSql(terms, ` AND ${text("passages_fts.rowid")} IN (SELECT t FROM listed)`);
+    const again = steps ? symbolSteps(terms, table, {texts: "listed"}) : {params: plain.params, sql: `wanted(t) AS MATERIALIZED (${plain.sql})`};
     const {results: files} = await db.prepare(`
       WITH chosen(n, id) AS MATERIALIZED (SELECT value ->> 0, value ->> 1 FROM json_each(?)),
         listed(n, t, file) AS MATERIALIZED (SELECT nf.notice_id, nf.text_id, min(nf.file) FROM chosen c CROSS JOIN notice_files nf ON nf.notice_id = c.n WHERE nf.text_id IS NOT NULL GROUP BY 1, 2),
         ${again.sql},
-        ${signed ? `rated(id, r) AS MATERIALIZED (SELECT p.id, exact_rank(p.packed, ?, 0) FROM (SELECT rowid AS id FROM passages_fts WHERE passages_fts MATCH ? AND ${text("rowid")} IN (SELECT t FROM wanted)) h CROSS JOIN passages p ON p.id = h.id),
+        ${signed ? `rated(id, r) AS MATERIALIZED (SELECT p.id, exact_rank(p.packed, ?, 0) FROM (SELECT id FROM looked WHERE has > 1 AND t IN (SELECT t FROM wanted)${unsigned.length ? ` UNION SELECT rowid FROM passages_fts WHERE passages_fts MATCH ? AND ${text("rowid")} IN (SELECT t FROM wanted)` : ""}) h CROSS JOIN passages p ON p.id = h.id),
         hits(id, s) AS MATERIALIZED (SELECT id, -(r ->> 0) FROM rated WHERE r IS NOT NULL),` : `hits(id, s) AS MATERIALIZED (SELECT rowid, bm25(passages_fts) FROM passages_fts WHERE passages_fts MATCH ? AND ${text("rowid")} IN (SELECT t FROM wanted)),`}
         best(id, t, s, pages, k) AS MATERIALIZED (SELECT id, ${text("id")}, s, count(id) OVER (PARTITION BY ${text("id")}), row_number() OVER (PARTITION BY ${text("id")} ORDER BY s, id) FROM hits),
         -- The page that ranked the notice comes first, and stands for its file.
@@ -715,7 +740,7 @@ export async function acrossNotices(db: Database | undefined, asked: {terms: Ter
       SELECT p.n AS notice_id, p.file, p.pages, f.filename, f.status, f.chars, s.snip, q.page, q.at, CASE WHEN s.id IS NOT NULL THEN unpack(q.packed) END AS text
       FROM placed p CROSS JOIN notice_files f ON f.notice_id = p.n AND f.file = p.file LEFT JOIN shown s ON s.id = p.id AND p.k <= ? LEFT JOIN passages q ON q.id = s.id
       ORDER BY p.n, p.k`)
-      .bind(JSON.stringify(results.map(({notice_id, id}) => [notice_id, id])), ...again.params, ...(signed ? [hows, any, hows, filesShown] : [any, filesShown, any]), filesShown).all<Row>();
+      .bind(JSON.stringify(results.map(({notice_id, id}) => [notice_id, id])), ...again.params, ...(signed ? [hows, ...(unsigned.length ? [anyOf(unsigned)] : []), hows, filesShown] : [any, filesShown, any]), filesShown).all<Row>();
     return {...answer, notices: results.flatMap((found): AcrossNotice[] => {
       const its = files.filter(({notice_id}) => notice_id === found.notice_id);
       // Here every page of a file was looked at: one of those not looked at before can have what is to be left out.

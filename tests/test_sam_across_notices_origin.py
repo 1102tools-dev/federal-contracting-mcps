@@ -95,7 +95,14 @@ def test_no_query_of_a_search_across_notices_is_refused(server):
     assert [(one["args"], sorted(one["found"])) for one in answers] == cases
 
 
-def test_a_word_with_a_symbol_finds_and_leaves_out_only_itself(server, tmp_path):
+@pytest.mark.parametrize("table", ["filled", "partly filled", "absent"])
+def test_a_word_with_a_symbol_finds_and_leaves_out_only_itself(server, tmp_path, table):
+    with sqlite3.connect(tmp_path / "index.sqlite") as db:
+        if table == "partly filled":
+            db.execute("INSERT INTO symbols_left SELECT max(id) FROM texts")
+            db.execute("DELETE FROM symbol_words WHERE passage >> 16 = (SELECT max(id) FROM texts)")
+        elif table == "absent":
+            db.executescript("DROP TABLE symbol_words; DROP TABLE symbols_left; DELETE FROM meta WHERE key = 'symbols_next'")
     signs, plain, mixed = (pair * 16 for pair in ("1a", "1b", "1c"))  # with C++ and the like, with the same words without symbols, with a page of each
     with sqlite3.connect(tmp_path / "notices.sqlite") as db:
         row = dict(zip(("department", "notice_type", "naics_code", "is_latest", "row_hash"), ("DEPT OF DEFENSE", "Solicitation", "333517", 1, "h")))

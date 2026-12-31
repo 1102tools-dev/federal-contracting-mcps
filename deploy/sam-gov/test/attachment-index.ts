@@ -37,6 +37,17 @@ const places = (text: string, hows: unknown): [from: number, to: number, which: 
     + (gaps.at(-1) ? gap(gaps.at(-1)) : star ? "[a-z\\d]*" : `(?![a-z\\d])${signs && /\d$/.test(words.at(-1)[0]) ? "(?!,\\d{3})" : ""}`);
   return [...text.matchAll(new RegExp(find, "gi"))].map(({0: match, index}) => [index, index + match.length, which]);
 }).sort((a: number[], b: number[]) => a[0] - b[0]);
+/** _symbol_keys there: which words of symbol_words to read for a term. */
+const keys = (hows: string, bit: (i: number) => number) => JSON.parse(hows).flatMap(({words, gaps, star}: any, i: number) => {
+  const found = words.flatMap(([word, ...others]: string[], n: number) => {
+    const [before, after] = [gaps[n].match(/([^ ])\1*$/)?.[0] ?? "", gaps[n + 1].match(/^([^ .])\1*/)?.[0] ?? ""];
+    const open = star && n === words.length - 1;
+    return others.length ? [] : [...(before ? [[before + word, open ? "\u{10ffff}" : ""]] : []), ...(after && !open ? [[word + after, ""]] : [])];
+  }).sort(([a]: string[], [b]: string[]) => b.length - a.length)[0];
+  if (!found) return [null];
+  const [key, more] = [found[0].toLowerCase(), found[1]], whole = words.length === 1 && !star && !key.includes("&") && key.length === gaps.join("").length + words[0][0].length;
+  return [[key, key + more, bit(i), Number(whole)], ...(whole || more ? [] : [[`${key} `, `${key} `, bit(i), 0]])];
+});
 const unpacked = (packed: unknown) => inflateSync(packed as Uint8Array).toString();
 const SIGNED: Record<string, (...args: any[]) => string | number | null> = {
   exact_words: (packed, wanted, unwanted) => [...new Set(places(unpacked(packed), wanted).map(([, , which]) => 2 << which))].reduce((sum, bit) => sum + bit, places(unpacked(packed), unwanted).length ? 1 : 0),
@@ -53,8 +64,8 @@ const SIGNED: Record<string, (...args: any[]) => string | number | null> = {
 };
 
 /** The origin server's connection (_index_connection in deploy/origin/sam-history/server.py). Titles are "x" but for these, and so is
- * the rest of a notice but for what `more` says of it. */
-export function origin(titles: Record<string, string> = {}, more: Record<string, Record<string, string | number>> = {}): Database & {asked: string[]; sqlite: DatabaseSync} {
+ * the rest of a notice but for what `more` says of it. Without `filled`, as while symbol_words lacks some texts. */
+export function origin(titles: Record<string, string> = {}, more: Record<string, Record<string, string | number>> = {}, {filled = true} = {}): Database & {asked: string[]; sqlite: DatabaseSync} {
   const sqlite = new DatabaseSync(":memory:");
   const [open, close] = MARKS;
   sqlite.exec("PRAGMA trusted_schema = ON");
@@ -70,6 +81,10 @@ export function origin(titles: Record<string, string> = {}, more: Record<string,
       place += match.length + after.length;
     }
     return JSON.stringify(spans);
+  });
+  sqlite.function("symbol_keys", (wanted, unwanted) => {
+    const all = [...keys(String(wanted), i => 2 << i), ...keys(String(unwanted), () => 1)];
+    return filled && !all.includes(null) ? JSON.stringify(all) : null;
   });
   for (const [name, answer] of Object.entries(SIGNED)) sqlite.function(name, {deterministic: true, varargs: true}, answer);
   sqlite.exec(`ATTACH '${at("fixtures/attachment-index/index.sqlite").pathname}' AS idx; ATTACH ':memory:' AS active; ATTACH ':memory:' AS archive`);

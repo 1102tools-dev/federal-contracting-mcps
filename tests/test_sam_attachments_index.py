@@ -371,6 +371,134 @@ def test_the_command_does_not_run_beside_a_load(served, tmp_path, monkeypatch, c
     assert f"AllowedCPUs={pinned[0][0]}-{pinned[0][-1]}\n" in unit
 
 
+def symbols(served):
+    """(word, text's hash, page) of every row, with what each index numbers its own way left out."""
+    db = index.connect(served.live)
+    try:
+        return sorted(db.execute("SELECT word, hash, passage & 65535 FROM symbol_words LEFT JOIN texts ON id = passage >> 16").fetchall(), key=str)
+    finally:
+        db.close()
+
+
+def before_the_table(served):
+    """The index as code from before symbol_words made it."""
+    db = index.connect(served.live, write=True)
+    db.executescript("DROP TABLE symbol_words; DROP TABLE symbols_left; DELETE FROM meta WHERE key = 'symbols_next'")
+    db.close()
+
+
+def test_the_words_with_symbols_of_a_text():
+    words = index.symbol_words
+    assert words("C++, c# and .NET; ASP.NET, example.net...x C ++") == {"c++", "c#", ".net"}
+    assert words("50% 0.50% $5 $5,000 $5.00 100%%") == {"50%", "50% ", "$5", "$5 ", "100%%"}
+    assert words("R&D, A & E; (OASIS+) @navy a@b #1") == {"r&", "&d", "a&", "&e", "oasis+", "@navy", "a@", "@b", "#1"}
+    assert words("CAF\u00c9+ \u0130# plain words, 52.212-4 __ ++ &") == {"cafe+", "i#"}
+    assert words("x" * 50 + "+" * 50) == {"x" * index.SYMBOL_WORD_CHARS + "+" * index.SYMBOL_RUN}
+
+
+def test_the_query_server_reads_the_table_as_it_was_written():
+    pytest.importorskip("starlette")
+    srv = load("sam_history_server_keys_test", ROOT / "deploy/origin/sam-history/server.py")
+    assert (srv.SYMBOL_WORD_CHARS, srv.SYMBOL_RUN, srv.PART_OF_NUMBER) == (index.SYMBOL_WORD_CHARS, index.SYMBOL_RUN, index.PART_OF_NUMBER)
+    every = [chr(code) for code in range(0x20, 0x3000) if not 0xD800 <= code < 0xE000]
+    assert [srv._fold(one) for one in every] == [index.fold(one) for one in every] and all(len(index.fold(one)) == 1 for one in every)
+
+    texts = ["C++ c", "C+", "C+++", "/C++/", "C ++", "C#", ".NET", "ASP.NET", "..NET", ".network", "50%", "0.50%", "1,50%", "50%%", "150%", "50 %", "$5", "$5,000", "$5.00", "$5,00", "$$5", "$50",
+             "R&D", "R & D", "R&DX", "R D", "R&&D", "#contracts", "#contract", "c" * 45 + "+", "c" * 40 + "+", "C++ developer", "C++.developer", "\u00c9+ e+", "+C++#", "a_c++"]
+    how = lambda words, *gaps, star=False: {"words": [word.split("|") for word in words.split()], "gaps": list(gaps), "star": star}
+    terms = [how("C", "", "++"), how("C", "", "+"), how("C", "", "#"), how("NET", ".", ""), how("50", "", "%"), how("0 50", "", ".", "%"), how("5", "$", ""), how("5 000", "$", " ", ""), how("5", "$", "", star=True),
+             how("R D", "", "&", ""), how("contract", "#", "", star=True), how("contract", "#", ""), how("c" * 45, "", "+"), how("c" * 40, "", "+"), how("C developer|developers", "", "++ ", ""), how("e", "", "+"), how("C", "+", "++#")]
+    for term in terms:
+        ranges = json.loads(srv._symbol_keys(json.dumps([term]), "[]"))
+        for text in texts:
+            listed = [whole for first, last, bit, whole in ranges for word in index.symbol_words(text) if first <= word <= last]
+            has = bool(srv._exact_words(index.pack(text), json.dumps([term]), "[]"))
+            assert (has and listed) or (not has and not any(listed)), (term, text)
+    assert json.loads(srv._symbol_keys(json.dumps(terms[:2]), json.dumps(terms[2:3]))) == [["c#", "c#", 1, 1], ["c++", "c++", 2, 1], ["c+", "c+", 4, 1]]
+    assert srv._symbol_keys(json.dumps([terms[0], how("C|D", "", "+")]), "[]") is None  # not covered: the pages are read
+
+
+def test_an_update_adds_the_symbol_words_of_new_texts_and_drops_those_of_removed_ones(served):
+    served.put(A, ("a.txt", "C++ here"), ("b.txt", "50% there"))
+    served.update()
+    assert [word for word, _, _ in symbols(served)] == ["50%", "c++"] and index.symbols_filled(served.live)
+    served.put(A, ("a.txt", "C++ here"))
+    served.put(B, ("c.txt", "R&D, and C++ too"))
+    served.update()
+    assert [word for word, _, _ in symbols(served)] == ["&d", "c++", "c++", "r&"] and index.symbols_filled(served.live)
+    served.drop(B)
+    served.update()
+    assert [word for word, _, _ in symbols(served)] == ["c++"] and index.symbols_left(served.live) == []
+    served.check()
+
+
+def test_texts_from_before_the_table_are_filled_in_and_the_rest_of_the_index_stays(served, monkeypatch):
+    monkeypatch.setattr(index, "FILL_PIECE", 1)
+    monkeypatch.setattr(index, "REINDEX_PAUSE_SECONDS", 0)
+    for notice, text in ((A, "C++ here"), (B, "50% there"), (C, "none")):
+        served.put(notice, ("a.txt", text))
+    served.update()
+    whole = symbols(served)
+    before_the_table(served)
+    assert len(index.symbols_left(served.live)) == 3 and not index.symbols_filled(served.live)
+
+    # An ordinary run makes the table, for what it adds; the others wait.
+    served.put(D, ("d.txt", "OASIS+"))
+    served.update()
+    assert [word for word, _, _ in symbols(served)] == ["oasis+"] and len(index.symbols_left(served.live)) == 3 and not index.symbols_filled(served.live)
+    rows = "SELECT * FROM passages ORDER BY id"
+    held = index.connect(served.live).execute(rows).fetchall()
+
+    asked = []
+    line, left = index.fill_symbols(served.path, budget_s=60, stop=lambda: asked.append(1) or len(asked) > 1)
+    assert left == 2 and "2 texts left" in line and len(index.symbols_left(served.live)) == 2 and not index.symbols_filled(served.live)
+    served.building.write_bytes(b"half a copy")  # one that was killed
+    assert index.fill_symbols(served.path, budget_s=60)[1] == 0 and index.symbols_filled(served.live) and not served.building.exists()
+    assert index.fill_symbols(served.path, budget_s=60) == ("no text is left to fill", 0)
+    assert [row for row in symbols(served) if row[0] != "oasis+"] == whole
+    assert index.connect(served.live).execute(rows).fetchall() == held and served.update().startswith("in step")
+    served.check()
+
+    # Code from before the table, put back for a while: it adds one text and removes another without a word to the table.
+    db = index.connect(served.live, write=True)
+    last, = db.execute("SELECT max(id) FROM texts").fetchone()
+    db.execute("DELETE FROM symbol_words WHERE passage >> 16 = ?", (last,))
+    db.execute("INSERT INTO symbol_words VALUES ('gone+', ?)", ((last + 9) << 16,))
+    db.execute("UPDATE meta SET value = ? WHERE key = 'symbols_next'", (str(last),))
+    db.close()
+    assert index.symbols_left(served.live) == [last] and not index.symbols_filled(served.live)
+    served.put(E, ("e.txt", "C# too"))
+    served.update()
+    assert index.symbols_left(served.live) == [last] and not index.symbols_filled(served.live)
+    assert index.fill_symbols(served.path, budget_s=60)[1] == 0 and index.symbols_filled(served.live)
+    assert [word for word, _, _ in symbols(served)] == ["50%", "c#", "c++", "oasis+"]
+
+
+def test_the_fill_command_does_not_run_beside_a_load(served, tmp_path, monkeypatch, capsys):
+    paths = [str(served.path), str(tmp_path / "sync.lock")]
+    monkeypatch.setattr(index.os, "sched_setaffinity", lambda pid, cores: None, raising=False)
+    monkeypatch.setattr(index.os, "nice", lambda _by: 10)
+    monkeypatch.setattr(index.signal, "signal", lambda *_: None)
+    served.put(A, ("a.txt", "C++ here"))
+    served.update()
+    before_the_table(served)
+    before = served.live.read_bytes()
+    with pytest.raises(SystemExit):
+        index.main(["--fill-symbols", *paths])
+    assert "--fill-symbols needs the job's sync.lock" in capsys.readouterr().err
+    (tmp_path / "sync.lock").touch()
+    monkeypatch.setattr(index, "_loads_running", lambda: ["sam-history-sync.service"])
+    assert index.main(["--fill-symbols", *paths]) == 3 and "sam-history-sync.service running" in capsys.readouterr().out
+    monkeypatch.setattr(index, "_loads_running", lambda: [])
+    with open(tmp_path / "sync.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assert index.main(["--fill-symbols", *paths]) == 3 and "the attachments job is running" in capsys.readouterr().out
+    assert served.live.read_bytes() == before and index.main(["--check-symbols", paths[0]]) == 3
+    assert "1 texts left to fill; searches do not use the table" in capsys.readouterr().out
+    assert index.main(["--fill-symbols", *paths]) == 0 and index.main(["--check-symbols", paths[0]]) == 0
+    assert "0 texts left to fill; searches use the table" in capsys.readouterr().out
+
+
 def test_the_worker_tests_search_an_index_made_by_this_code(served):
     """UPDATE_FIXTURE=1 makes it again."""
     for notice, bundle in json.loads((FIXTURE / "bundles.json").read_text()).items():
@@ -391,7 +519,7 @@ def test_the_worker_tests_search_an_index_made_by_this_code(served):
             return [db.execute(sql).fetchall() for sql in (
                 "SELECT type, name, sql FROM sqlite_master ORDER BY 1, 2", "SELECT id, hash, chars, passages FROM texts ORDER BY id",
                 "SELECT p.id, page, at, own, t.text FROM passages p JOIN passages_text t ON t.id = p.id ORDER BY p.id",
-                "SELECT * FROM notice_files ORDER BY 1, 2", "SELECT notice_id FROM notices ORDER BY 1", "SELECT value FROM meta WHERE key = 'schema_version'")]
+                "SELECT * FROM notice_files ORDER BY 1, 2", "SELECT * FROM symbol_words ORDER BY 1, 2", "SELECT * FROM symbols_left", "SELECT notice_id FROM notices ORDER BY 1", "SELECT value FROM meta WHERE key = 'schema_version'")]
         finally:
             db.close()
 
