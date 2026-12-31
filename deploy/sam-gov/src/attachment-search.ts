@@ -53,13 +53,16 @@ interface How {
   joins?: string[];
   /** The number is a whole one: 675,008.12 is not in 2,675,008.12. */
   number?: true;
+  /** A number without commas, not to be found as part of one with them: 250 is not in 250,000 or 1,250. */
+  group?: true;
 }
 export interface Terms {
   /** Each word or phrase as typed, and its FTS5 query. A caller may widen a query with spellings of its own: '("a" OR "b")'.
-   * The index knows no symbols: with `symbols`, a passage its query finds has the term only if the server says so. */
+   * The index knows no symbols: with `symbols`, a passage its query finds has the term only if the server says so. So it is with
+   * how.group, but most passages found do have such a number, so fewer are read (NUMBERED). */
   words: {word: string; match: string; quoted: boolean; symbols: boolean; how: How}[];
   /** What to leave out, as typed, one query for all of it without symbols, and what has symbols. */
-  without: {words: string[]; match: string | null; symbols: {match: string; how: How}[]} | null;
+  without: {words: string[]; match: string | null; symbols: {match: string; how: How}[]; numbers?: {match: string; how: How}[]} | null;
   /** Symbols that are not looked for, with what they were typed in. */
   ignored: {symbols: string; typed: string}[];
 }
@@ -73,6 +76,13 @@ const OTHER_SYMBOLS = /[^\P{S}+$`\u00b4\u00a8]|[\u00a7\u00b6\u2030]/gu;
 const SHORT_CODE = /^[^\p{L}\p{N}]*(?:\d{1,2}\s*(\()\s*\p{L}\s*\)|\p{L}-\d{1,4}\p{L}?)[^\p{L}\p{N}]*$/u;
 /** A number with commas. */
 const LONG_NUMBER = /(?<!\d)\d{1,3}(?:,\d{3})+(?!\d)/;
+
+/** Whether a word or phrase begins or ends with a number that can be part of one with commas: at its end one to three digits, before a
+ * comma or after one, and at its start three. The numbers of 52.212-4, 800-171 or 1/2 are not looked at. */
+function hasGroup(raw: string): boolean {
+  const typed = raw.split(/\s+/).map(part => part.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "")).filter(Boolean);
+  return (/^\d{3}(?:\.\d+)?$/.test(typed[0]) || /^\d{1,3}$/.test(typed.at(-1)!)) && !typed.some(part => /^\d+\/\d+$/.test(part));
+}
 
 /** What stands before, between or after words, as How has it. */
 function gapOf(typed: string, first: boolean, last: boolean): string {
@@ -123,9 +133,10 @@ export function attachmentTerms(keywords: string, {plurals = false} = {}): Terms
     const joins = code ? (code[1] ? ["", "(", ")"] : ["", "-", ""]) : undefined;
     const number = LONG_NUMBER.test(raw);
     const symbols = signs || Boolean(joins) || number;
+    const group = !symbols && !star && hasGroup(raw);
     const last = text.match(/\S+$/)![0];
     const forms = plurals && !star && !gaps.at(-1) ? endings(last) : [last];
-    const how: How = {words: [...text.split(" ").slice(0, -1).map(word => [word]), forms].map(all => all.map(word => word.normalize("NFC"))), gaps, star, ...(joins ? {joins} : {}), ...(number ? {number} : {})};
+    const how: How = {words: [...text.split(" ").slice(0, -1).map(word => [word]), forms].map(all => all.map(word => word.normalize("NFC"))), gaps, star, ...(joins ? {joins} : {}), ...(number ? {number} : {}), ...(group ? {group} : {})};
     const match = star ? `"${text}"*` : anyOf(forms.map(form => `"${text.slice(0, -last.length)}${form}"`));
     // Shown as typed, without what surrounds it: 52.212-4, not 52 212 4.
     const word = gaps[0] + raw.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}\p{M}]+$/gu, "").replace(/\s+/g, " ") + (code?.[1] ? ")" : gaps.at(-1)) + (star ? "*" : "");
@@ -137,9 +148,10 @@ export function attachmentTerms(keywords: string, {plurals = false} = {}): Terms
     not = false;
   }
   if (!words.size) throw new ToolError(without.size ? "keywords only says what to leave out. Add at least one word to look for, e.g. cybersecurity -hardware." : "keywords has no searchable words.");
-  const out = [...without.values()], plain = out.filter(({symbols}) => !symbols).map(({match}) => match);
+  const out = [...without.values()], plain = out.filter(({symbols, how}) => !symbols && !how.group).map(({match}) => match);
+  const numbers = out.filter(({how}) => how.group).map(({match, how}) => ({match, how}));
   return {words: [...words].map(([word, term]) => ({word, ...term})), ignored,
-    without: out.length ? {words: [...without.keys()], match: plain.length ? anyOf(plain) : null, symbols: out.filter(({symbols}) => symbols).map(({match, how}) => ({match, how}))} : null};
+    without: out.length ? {words: [...without.keys()], match: plain.length ? anyOf(plain) : null, symbols: out.filter(({symbols}) => symbols).map(({match, how}) => ({match, how})), ...(numbers.length ? {numbers} : {})} : null};
 }
 
 const anyOf = (matches: string[]): string => (matches.length > 1 ? `(${matches.join(" OR ")})` : matches[0]);
@@ -153,6 +165,8 @@ export interface Unavailable {
   reason: string;
 }
 
+/** The server does not know text_has yet. */
+class OldServer extends Error {}
 /** The index was replaced between two questions about it. */
 class Changed extends Error {}
 
@@ -165,6 +179,7 @@ async function attempt<T extends object>(db: Database | undefined, ask: (db: Dat
       if (error instanceof Changed && tries < 3) continue;
       if (error instanceof Changed) return {state: "unavailable", reason: "attachment_index_changed"};
       if (!(error instanceof HistoryOriginError)) throw error;
+      if (error.status === 400 && error.detail?.includes("no such function: text_has")) throw new OldServer();
       // As for the notices: when the server is not there at all, the next requests do not wait to find out.
       if (originUnreachable(error)) boxHealth.downUntil = Date.now() + 10_000;
       return {state: "unavailable", reason: error.category.replace("history_origin", "attachment_index")};
@@ -365,8 +380,8 @@ export async function insideShared(db: Database | undefined, asked: InsideAsked 
 async function lookInside(db: Database, {terms, perFile = 20, most = 60}: InsideAsked, scope: {sql: string; params: unknown[]}, order: (more: {results: Row[]}[]) => string[], more: Statement[] = []): Promise<{updated: string | null; of: (notice: string) => Inside}> {
   if (terms.words.length > MAX_INSIDE_WORDS) throw new RangeError(`at most ${MAX_INSIDE_WORDS} words can be looked for inside notices`);
   // One search for each word, then those for what to leave out: together, but for what has symbols.
-  const {match: plain = null, symbols: signed = []} = terms.without ?? {};
-  const looks: {match: string; hows?: How[]}[] = [...terms.words.map(({match, symbols, how}) => ({match, ...(symbols ? {hows: [how]} : {})})),
+  const {match: plain = null} = terms.without ?? {}, signed = [...(terms.without?.symbols ?? []), ...(terms.without?.numbers ?? [])];
+  const looks: {match: string; hows?: How[]}[] = [...terms.words.map(({match, symbols, how}) => ({match, ...(symbols || how.group ? {hows: [how]} : {})})),
     ...(plain ? [{match: plain}] : []), ...(signed.length ? [{match: anyOf(signed.map(({match}) => match)), hows: signed.map(({how}) => how)}] : [])];
   const answers = await db.batch!([
     db.prepare(META).bind(),
@@ -598,8 +613,41 @@ const CUT = "[1102tools:cut]";
 
 const text = (id: string) => `${id} >> ${PER_TEXT_BITS}`;
 
+/** The most numbers of one search that are looked at so (three take a third of a second), those with the most digits first: a single digit
+ * is hardly ever in a file only as part of a longer number. */
+const MAX_NUMBERS = 3;
+const numbersOf = (terms: Terms) => terms.words.filter(({how}) => how.group);
+/** Where some numbers (How's group) are not just part of longer ones: which of a list of [query, hows], and the text. The passages of a
+ * text are read until one has the number, most often the first. */
+const NUMBERED = (texts: string) => `SELECT DISTINCT j.k, ${text("passages_fts.rowid")} AS t FROM (SELECT key AS k, value ->> 0 AS match, value ->> 1 AS hows FROM json_each(?) LIMIT -1) j CROSS JOIN passages_fts
+  WHERE passages_fts MATCH j.match AND ${text("passages_fts.rowid")} IN (SELECT t FROM ${texts}) AND ${textHas(text("passages_fts.rowid"), "j.k", "j.hows", "passages_fts.rowid")}`;
+/** Whether a text has one of some numbers, or with `which` null all of them on one page, as far as its pages were asked, this one too. (Asked
+ * of one page alone, its id with a minus stands for the text.) */
+const textHas = (id: string, which: string, hows: string, page: string) => `CASE WHEN text_has(${id}, ${which}, ${hows}, NULL) THEN 1 ELSE text_has(${id}, ${which}, ${hows}, (SELECT p.packed FROM passages p WHERE p.id = ${page})) END`;
+const numbered = (terms: {match: string; how: How}[]) => JSON.stringify(terms.map(({match}) => [match, JSON.stringify(terms.map(({how}) => how))]));
+/** Whether a passage has every number of a list of `count`. */
+const hasNumbers = (id: string, count: number) => `exact_words((SELECT p.packed FROM passages p WHERE p.id = ${id}), ?, '[]') = ${(2 << count) - 2}`;
+
+/** Of the texts of a step, those that truly have every number and none to leave out. */
+function numbersSql(terms: Terms, texts: string): {sql: string; params: unknown[]} | undefined {
+  const numbers = numbersOf(terms), out = terms.without?.numbers ?? [];
+  if (!numbers.length && !out.length) return undefined;
+  return {
+    sql: `WITH numbered(k, t) AS MATERIALIZED (${NUMBERED(texts)}) `
+      + (numbers.length ? `SELECT t FROM numbered WHERE k < ${numbers.length} GROUP BY t HAVING count(*) = ${numbers.length}` : `SELECT t FROM ${texts}`)
+      + (out.length ? ` EXCEPT SELECT t FROM numbered WHERE k >= ${numbers.length}` : ""),
+    params: [numbered([...numbers, ...out])],
+  };
+}
+
 /** The texts that have every word and none to leave out. */
-function wantedSql(terms: Terms, within = "", when = ""): {sql: string; params: unknown[]} {
+function wantedSql(terms: Terms, within = ""): {sql: string; params: unknown[]} {
+  const words = wordedSql(terms, within), numbers = numbersSql(terms, "able");
+  return numbers ? {sql: `WITH able(t) AS MATERIALIZED (${words.sql}) SELECT t FROM (${numbers.sql})`, params: [...words.params, ...numbers.params]} : words;
+}
+
+/** The same, with a number also where it is only part of a longer one. */
+function wordedSql(terms: Terms, within = "", when = ""): {sql: string; params: unknown[]} {
   const has = (match: string) => `passages_fts MATCH ${match}${within}`;
   return {
     sql: `SELECT t FROM (SELECT DISTINCT j.key, ${text("passages_fts.rowid")} AS t FROM json_each(?) j CROSS JOIN passages_fts WHERE ${has("j.value")}${when}) GROUP BY t HAVING count(*) = ${terms.words.length}${terms.without?.match ? ` EXCEPT SELECT ${text("rowid")} FROM passages_fts WHERE ${has("?")}` : ""}`,
@@ -618,8 +666,10 @@ function symbolSteps(terms: Terms, table: boolean, {texts, newest, checked = CHE
   const hows = [signed, out].map(all => JSON.stringify(all.map(({how}) => how)));
   // The table's own pages need no other search for the word; the others are of texts that have all the words.
   const bareTerms = table ? {...terms, words: terms.words.filter(({symbols}) => !symbols)} : terms;
-  const bare = bareTerms.words.length ? wantedSql(bareTerms, within, table ? ` AND ${READY}` : "") : undefined;
+  const bare = bareTerms.words.length ? wordedSql(bareTerms, within, table ? ` AND ${READY}` : "") : undefined;
   const lessLater = !bare && less;
+  // Last, when few texts are left.
+  const numbers = numbersSql(terms, "signs");
   const dated = newest ? ` LEFT JOIN recent r ON r.t = ${text("f.id")}` : "";
   // Read once for all of them, since each step read is copied (see acrossNotices).
   const each = [...signed.map((_, i) => `max(has & ${2 << i}) > 0`), ...(out.length ? ["max(has & 1) = 0"] : [])].join(" AND ");
@@ -629,9 +679,9 @@ function symbolSteps(terms: Terms, table: boolean, {texts, newest, checked = CHE
         (${table ? `SELECT s.passage AS id, sum(DISTINCT CASE WHEN j.value ->> 3 THEN j.value ->> 2 ELSE 0 END) AS known, max(NOT j.value ->> 3) AS unread FROM ready CROSS JOIN json_each(ready.keys) j CROSS JOIN symbol_words s WHERE s.word >= (j.value ->> 0) AND s.word <= (j.value ->> 1)${bare ? ` AND ${text("s.passage")} IN (SELECT t FROM bare)` : ""}${texts ? ` AND ${text("s.passage")} IN (SELECT t FROM ${texts})` : ""} GROUP BY 1`
           : `SELECT rowid AS id, 0 AS known, 1 AS unread FROM passages_fts WHERE passages_fts MATCH ? AND ${text("rowid")} IN (SELECT t FROM bare)`}) f${dated}),
       looked(id, t, has) AS MATERIALIZED (SELECT c.id, ${text("c.id")}, CASE WHEN c.unread THEN exact_words((SELECT p.packed FROM passages p WHERE p.id = c.id), ?, ?) ELSE c.known END FROM candidates c${newest ? " WHERE c.k <= CASE WHEN c.passes THEN ? WHEN c.others <= ? THEN c.k ELSE 0 END" : ""}),
-      wanted(t) AS MATERIALIZED (${signed.length ? `SELECT t FROM looked GROUP BY t HAVING ${each}${lessLater ? ` EXCEPT SELECT ${text("rowid")} FROM passages_fts WHERE passages_fts MATCH ?` : ""}` : "SELECT t FROM bare EXCEPT SELECT t FROM looked WHERE has & 1"})`,
+      ${numbers ? "signs" : "wanted"}(t) AS MATERIALIZED (${signed.length ? `SELECT t FROM looked GROUP BY t HAVING ${each}${lessLater ? ` EXCEPT SELECT ${text("rowid")} FROM passages_fts WHERE passages_fts MATCH ?` : ""}` : "SELECT t FROM bare EXCEPT SELECT t FROM looked WHERE has & 1"})${numbers ? `, wanted(t) AS MATERIALIZED (${numbers.sql})` : ""}`,
     params: [...(table ? hows : []), ...(bare?.params ?? []), ...(newest?.params ?? []), ...(table ? [] : [anyOf([...signed, ...out].map(({match}) => match))]), ...hows,
-      ...(newest ? [checked.passing, checked.others] : []), ...(lessLater ? [lessLater] : [])],
+      ...(newest ? [checked.passing, checked.others] : []), ...(lessLater ? [lessLater] : []), ...(numbers?.params ?? [])],
   };
 }
 /** Of the steps above. Asked before the words are searched for, so that next to nothing is read when it is not. */
@@ -671,16 +721,36 @@ export const MAX_ACROSS_WORDS = 10;
  * `archived` are the filters for the notices SAM.gov lists as active and for those it has archived; leave one out to leave
  * those notices out.
  *
+ * A server from before text_has finds a number also as part of a longer one.
+ *
  * Contract text is mostly the same clauses over and over, so what tells notices apart is the wording around a match (`wording`
  * in deploy/origin/sam-history/server.py). A wording many notices have weighs less, whatever the filters. Each wording belongs
  * to the best notice that has it: a notice is shown by its best page whose wording is all its own, and one with no such page
  * comes last (repeat). Where pages are not compared, the same goes for whole files. */
-export async function acrossNotices(db: Database | undefined, asked: {terms: Terms; active?: Filters; archived?: Filters; limit: number; offset: number; filesShown?: number; rankedPages?: number; comparedPages?: number; checkedPages?: typeof CHECKED}): Promise<({state: "ok"} & Across) | Unavailable> {
-  const {terms, active, archived, limit, offset, filesShown = FILES_SHOWN, rankedPages = RANKED_PAGES, comparedPages = RANKING.compared, checkedPages = CHECKED} = asked;
-  const matches = terms.words.map(({match}) => match);
+export async function acrossNotices(db: Database | undefined, asked: AcrossAsked): Promise<({state: "ok"} & Across) | Unavailable> {
+  try {
+    return await searchAcross(db, asked);
+  } catch (error) {
+    if (!(error instanceof OldServer)) throw error;
+    const {words, without} = asked.terms;
+    const {numbers = [], ...others} = without ?? {words: [], match: null, symbols: []};
+    return searchAcross(db, {...asked, terms: {...asked.terms, words: words.map(word => ({...word, how: asWord(word.how)})),
+      without: without && {...others, match: numbers.length ? anyOf([...(others.match ? [others.match] : []), ...numbers.map(({match}) => match)]) : others.match}}});
+  }
+}
+
+const asWord = ({group: _, ...how}: How): How => how;
+
+interface AcrossAsked {terms: Terms; active?: Filters; archived?: Filters; limit: number; offset: number; filesShown?: number; rankedPages?: number; comparedPages?: number; checkedPages?: typeof CHECKED}
+
+async function searchAcross(db: Database | undefined, asked: AcrossAsked): Promise<({state: "ok"} & Across) | Unavailable> {
+  const {active, archived, limit, offset, filesShown = FILES_SHOWN, rankedPages = RANKED_PAGES, comparedPages = RANKING.compared, checkedPages = CHECKED} = asked;
+  const matches = asked.terms.words.map(({match}) => match);
   if (matches.length > MAX_ACROSS_WORDS) throw new RangeError(`acrossNotices takes at most ${MAX_ACROSS_WORDS} words`);
   // NEAR takes nothing else.
   if (!matches.every(match => /^"[^"]*"\*?$/.test(match))) throw new RangeError("acrossNotices takes words and phrases without other spellings");
+  const looked = new Set(numbersOf(asked.terms).map(({how}) => how).sort((a, b) => String(b.words[0]).length - String(a.words[0]).length).slice(0, MAX_NUMBERS));
+  const terms = {...asked.terms, words: asked.terms.words.map(word => word.how.group && !looked.has(word.how) ? {...word, how: asWord(word.how)} : word)};
   const R = RANKING;
   // Each look at one page for a word with * goes through every word it begins: thousands of pages are read in one go instead.
   const starred = terms.words.some(({how}) => how.star);
@@ -691,11 +761,16 @@ export async function acrossNotices(db: Database | undefined, asked: {terms: Ter
   const signed = terms.words.some(({symbols}) => symbols);
   const steps = signed || Boolean(terms.without?.symbols.length);
   const hows = JSON.stringify(terms.words.map(({how}) => how));
+  // Numbers are searched for in the index, and then read in the pages that are ranked or shown.
+  const numbers = numbersOf(terms), numberHows = JSON.stringify(numbers.map(({how}) => how));
+  const read = signed || numbers.length > 0;
   // The pages with all of them, for which the other words are searched for in the index.
   const unsigned = terms.words.filter(({symbols}) => !symbols).map(({match}) => match);
   const everyExact = `SELECT id FROM looked WHERE has >= ${2 ** (terms.words.length - unsigned.length + 1) - 2}${unsigned.length ? " AND id IN (SELECT rowid FROM passages_fts WHERE passages_fts MATCH ?)" : ""}`;
   const everyParams = unsigned.length ? [allOf(unsigned)] : [];
-  const wanted = wantedSql(terms);
+  // Whether a text truly has a number is asked only of notices that pass the filters; of the others, only same_wording needs it, page by page.
+  const later = !steps && numbers.length > 0 && !terms.without?.numbers;
+  const wanted = later ? wordedSql(terms) : wantedSql(terms);
   const lists = [
     ...(active ? [{table: "opportunities", archived: 0, ...active}] : []),
     // On the day a notice is archived both can have it.
@@ -707,15 +782,17 @@ export async function acrossNotices(db: Database | undefined, asked: {terms: Ter
     `SELECT o.notice_id, o.posted_date, ${archived}, o.rowid FROM notices x CROSS JOIN ${table} o ON o.notice_id = x.notice_id${where.length ? ` WHERE ${where.join(" AND ")}` : ""}`);
   // The words in a notice's title, and in its title or description. This index reads word stems: "clean" finds "cleaning".
   const said = lists.flatMap(({table, archived}) => ["{title} : ", ""].map(columns =>
-    `SELECT f.rowid AS r, ${archived} AS a, ${columns ? 1 : 0} AS title${signed ? ", j.value ->> 1 AS how" : ""} FROM json_each(?) j CROSS JOIN ${table}_fts f WHERE ${table}_fts MATCH '${columns}(' || ${signed ? "(j.value ->> 0)" : "j.value"} || ')'`));
+    `SELECT f.rowid AS r, ${archived} AS a, ${columns ? 1 : 0} AS title${read ? ", j.value ->> 1 AS how" : ""} FROM json_each(?) j CROSS JOIN ${table}_fts f WHERE ${table}_fts MATCH '${columns}(' || ${read ? "(j.value ->> 0)" : "j.value"} || ')'`));
   // Nor does it have symbols. Of m, so that only the notices matched are read.
-  const saidExact = signed ? ` AND exact_text(CASE m.a ${lists.map(({table, archived}) =>
+  const saidExact = read ? ` AND exact_text(CASE m.a ${lists.map(({table, archived}) =>
     `WHEN ${archived} THEN (SELECT CASE WHEN f.title THEN o.title ELSE o.title || ' ' || coalesce(o.description, '') END FROM ${table} o WHERE o.rowid = m.r)`).join(" ")} END, f.how)` : "";
   // The joins are written in the order they are to run in (CROSS JOIN, and + to keep an index out of it): SQLite cannot know
   // how many texts a word is in, and its own guesses took seconds. It also copies a step into each step that reads it, and
   // new versions refuse a query that comes to 1,000 tables that way: so each is read as seldom as can be, and the words are one
   // list (json_each), not a step each.
   //   t text, n notice, d posted, a archived, r its row, s how well the words match, w wording, v score
+  // The pages with all words still have to be asked for their numbers. For a number alone, `wanted` has said so, and with `later`, on_one_page.
+  const lazily = numbers.length > 0 && several && !later;
   const passingParams = lists.flatMap(({params}) => params);
   const searchFor = (table: boolean): {sql: string; params: unknown[]} => {
     const passing = `eligible(n, d, a, r) AS MATERIALIZED (${eligible.join(" UNION ALL ")}),`;
@@ -725,7 +802,11 @@ export async function acrossNotices(db: Database | undefined, asked: {terms: Ter
     const sql = `
       WITH ${exact ? `${exact.sql},` : `wanted(t) AS MATERIALIZED (${wanted.sql}),
         ${passing}`}
-        own(t, n, d, a, r) AS MATERIALIZED (SELECT DISTINCT nf.text_id, e.n, e.d, e.a, e.r FROM eligible e CROSS JOIN notice_files nf ON nf.notice_id = e.n WHERE +nf.text_id IN (SELECT t FROM wanted)),
+        ${later ? "possible" : "own"}(t, n, d, a, r) AS MATERIALIZED (SELECT DISTINCT nf.text_id, e.n, e.d, e.a, e.r FROM eligible e CROSS JOIN notice_files nf ON nf.notice_id = e.n WHERE +nf.text_id IN (SELECT t FROM wanted)),
+        ${later ? `possible_texts(t) AS MATERIALIZED (SELECT DISTINCT t FROM possible),
+        ${several ? `on_one_page(t) AS MATERIALIZED (SELECT DISTINCT ${text("passages_fts.rowid")} FROM passages_fts WHERE passages_fts MATCH ? AND ${text("passages_fts.rowid")} IN (SELECT t FROM possible_texts) AND ${textHas(text("passages_fts.rowid"), "NULL", "?", "passages_fts.rowid")}),
+        not_yet(t) AS MATERIALIZED (SELECT t FROM possible_texts EXCEPT SELECT t FROM on_one_page),` : ""}
+        own(t, n, d, a, r) AS MATERIALIZED (SELECT * FROM possible WHERE t IN (${several ? "SELECT t FROM on_one_page UNION ALL " : ""}SELECT t FROM (${numbersSql(terms, several ? "not_yet" : "possible_texts")!.sql}))),` : ""}
         mine(t) AS MATERIALIZED (SELECT DISTINCT t FROM own),
         matched(n, d, a, r) AS MATERIALIZED (SELECT DISTINCT n, d, a, r FROM own),
         size(ranks) AS MATERIALIZED (SELECT count(id) <= ? FROM (${signed ? `SELECT id FROM (${everyExact}) WHERE ${text("id")} IN (SELECT t FROM mine)`
@@ -739,7 +820,7 @@ export async function acrossNotices(db: Database | undefined, asked: {terms: Ter
         placed(id, t, s, m, near, pages, k) AS MATERIALIZED (SELECT id, t, s, m, near, count(id) OVER (PARTITION BY t), row_number() OVER (PARTITION BY t ORDER BY near DESC, s DESC, id)
           FROM (SELECT id, t, s, m, ${signed ? "near" : several ? "id IN (SELECT id FROM close)" : "1"} AS near FROM hits)),
         picked(id, t, s, m, near, pages) AS MATERIALIZED (SELECT id, t, s / max(CASE WHEN m THEN s END) OVER (), m, near, pages
-          FROM (SELECT id, t, s, m, near, pages FROM placed WHERE k <= ${R.perText} ORDER BY m DESC, k, s DESC LIMIT ?)),
+          FROM (SELECT id, t, s, m, near, pages FROM ${numbers.length && !signed ? `(SELECT * FROM placed WHERE k <= ${R.perText} ORDER BY m DESC, k, s DESC LIMIT -1) l WHERE text_has(-l.id, NULL, ?, (SELECT p.packed FROM passages p WHERE p.id = l.id))` : `placed WHERE k <= ${R.perText} ORDER BY m DESC, k, s DESC`} LIMIT ?)),
 
         worded(id, t, s, m, near, pages, w) AS MATERIALIZED (${signed ? `SELECT p.*, wording(exact_snippet(q.packed, ?, '${OPEN_MARK}', '${CLOSE_MARK}', '', ${R.words})) FROM picked p CROSS JOIN passages q ON q.id = p.id`
           : `SELECT p.*, wording(snippet(passages_fts, 0, '${OPEN_MARK}', '${CLOSE_MARK}', '', ${R.words})) FROM ${pagesOf("picked p")} WHERE passages_fts MATCH ?`}),
@@ -756,7 +837,7 @@ export async function acrossNotices(db: Database | undefined, asked: {terms: Ter
           FROM (SELECT o.n, w.id, w.w, w.v + b.extra AS v, w.notices, b.d FROM weighed w CROSS JOIN own o ON o.t = w.t CROSS JOIN about b ON b.n = o.n)),
         shown(n, id, v, notices, taken, k) AS MATERIALIZED (SELECT n, id, v, notices, max(taken), row_number() OVER (PARTITION BY n ORDER BY max(taken), v DESC, id) FROM claimed GROUP BY n, id),
 
-        together(n) AS MATERIALIZED (SELECT DISTINCT n FROM own WHERE t IN (SELECT t FROM placed)),
+        together(n) AS MATERIALIZED (SELECT DISTINCT n FROM own WHERE t IN (SELECT t FROM ${later && several ? "on_one_page" : "placed"}${lazily ? ` WHERE m AND ${textHas("t", "NULL", "?", "placed.id")}` : ""})),
         scored(n, d, a, id, v, taken, notices, apart, far) AS MATERIALIZED (SELECT n, d, a, id, v, taken, notices, apart, apart AND title < ${R.titleForApart} FROM (
           SELECT b.n, b.d, b.a, b.title, s.id, coalesce(s.v, b.extra + ${R.uncompared}) AS v, s.taken, s.notices, (SELECT ranks FROM size) AND b.n NOT IN (SELECT n FROM together) AS apart
           FROM about b LEFT JOIN shown s ON s.n = b.n AND s.k = 1)),
@@ -769,9 +850,9 @@ export async function acrossNotices(db: Database | undefined, asked: {terms: Ter
         (SELECT json_array(coalesce(sum(passes), 0), coalesce(sum(passes AND k <= ${checkedPages.passing}), 0), coalesce(max(others) > ${checkedPages.others}, 0)) FROM candidates) AS looked_at${table ? `, ${READY} AS ready` : ""}
       FROM (SELECT 1) LEFT JOIN listed ON` : `
       FROM listed WHERE`} place = 1 OR (place > ? AND place <= ?) ORDER BY place`;
-    const params = [...(exact?.params ?? [...wanted.params, ...passingParams]), rankedPages, ...(signed ? everyParams : [all]), rankedPages + 1,
-      ...(signed ? [hows, ...everyParams] : [all, ...(several ? [`NEAR(${matches.join(" ")}, ${R.near})`] : [])]), comparedPages, signed ? hows : any,
-      ...said.map(() => JSON.stringify(signed ? terms.words.map(({match, symbols, how}) => [match, symbols ? JSON.stringify([how]) : null]) : matches)), offset, offset + limit];
+    const params = [...(exact?.params ?? [...wanted.params, ...passingParams, ...(later ? [...(several ? [all, numberHows, numberHows] : []), ...numbersSql(terms, "")!.params] : [])]), rankedPages, ...(signed ? everyParams : [all]), rankedPages + 1,
+      ...(signed ? [hows, ...everyParams] : [all, ...(several ? [`NEAR(${matches.join(" ")}, ${R.near})`] : [])]), ...(numbers.length && !signed ? [numberHows] : []), comparedPages, signed ? hows : any,
+      ...said.map(() => JSON.stringify(read ? terms.words.map(({match, symbols, how}) => [match, symbols || how.group ? JSON.stringify([how]) : null]) : matches)), ...(lazily ? [numberHows, numberHows] : []), offset, offset + limit];
     return {sql, params};
   };
 
@@ -795,14 +876,16 @@ export async function acrossNotices(db: Database | undefined, asked: {terms: Ter
       return {index_updated_at, total: 0, repeats: 0, apart_left_out: 0, order: "best", elsewhere: first.elsewhere ? several ? "somewhere" : "together" : false, could_have, checked, notices: []};
     }
     if (!first) {
+      const wanted = wantedSql(terms);
       const {results: [held]} = await db.prepare(`WITH wanted(t) AS MATERIALIZED (${wanted.sql}) SELECT EXISTS (SELECT t FROM wanted) AS elsewhere, `
-        + `${several ? `EXISTS (SELECT 1 FROM passages_fts WHERE passages_fts MATCH ? AND ${text("rowid")} IN (SELECT t FROM wanted))` : "1"} AS together`).bind(...wanted.params, ...(several ? [all] : [])).all<Row>();
+        + `${several ? `EXISTS (SELECT 1 FROM passages_fts WHERE passages_fts MATCH ? AND ${text("rowid")} IN (SELECT t FROM wanted)${several && numbers.length ? ` AND ${hasNumbers("passages_fts.rowid", numbers.length)}` : ""})` : "1"} AS together`).bind(...wanted.params, ...(several ? [all, ...(numbers.length ? [numberHows] : [])] : [])).all<Row>();
       return {index_updated_at, total: 0, repeats: 0, apart_left_out: 0, order: "best", elsewhere: held.elsewhere ? held.together ? "together" : "apart" : false, could_have, checked, notices: []};
     }
     const answer = {index_updated_at, total: first.total, repeats: first.repeats, apart_left_out: first.left_out, order: first.ranks ? "best" as const : "newest" as const, elsewhere: false as const, could_have, checked};
     const results = rows.filter(({place, far}) => place > offset && place <= offset + limit && !far);
     if (!results.length) return {...answer, notices: []};
 
+    const wordsOnly = terms.words.filter(({how}) => !how.group).map(({match}) => match);
     const plain = wantedSql(terms, ` AND ${text("passages_fts.rowid")} IN (SELECT t FROM listed)`);
     const again = steps ? symbolSteps(terms, table, {texts: "listed"}) : {params: plain.params, sql: `wanted(t) AS MATERIALIZED (${plain.sql})`};
     const {results: files} = await db.prepare(`
@@ -810,17 +893,17 @@ export async function acrossNotices(db: Database | undefined, asked: {terms: Ter
         listed(n, t, file) AS MATERIALIZED (SELECT nf.notice_id, nf.text_id, min(nf.file) FROM chosen c CROSS JOIN notice_files nf ON nf.notice_id = c.n WHERE nf.text_id IS NOT NULL GROUP BY 1, 2),
         ${again.sql},
         ${signed ? `rated(id, r) AS MATERIALIZED (SELECT p.id, exact_rank(p.packed, ?, 0) FROM (SELECT id FROM looked WHERE has > 1 AND t IN (SELECT t FROM wanted)${unsigned.length ? ` UNION SELECT rowid FROM passages_fts WHERE passages_fts MATCH ? AND ${text("rowid")} IN (SELECT t FROM wanted)` : ""}) h CROSS JOIN passages p ON p.id = h.id),
-        hits(id, s) AS MATERIALIZED (SELECT id, -(r ->> 0) FROM rated WHERE r IS NOT NULL),` : `hits(id, s) AS MATERIALIZED (SELECT rowid, bm25(passages_fts) FROM passages_fts WHERE passages_fts MATCH ? AND ${text("rowid")} IN (SELECT t FROM wanted)),`}
+        hits(id, s) AS MATERIALIZED (SELECT id, -(r ->> 0) FROM rated WHERE r IS NOT NULL),` : `hits(id, s) AS MATERIALIZED (SELECT rowid, bm25(passages_fts) FROM passages_fts WHERE passages_fts MATCH ? AND ${text("rowid")} IN (SELECT t FROM wanted)${numbers.length ? ` AND (${wordsOnly.length ? "rowid IN (SELECT rowid FROM passages_fts WHERE passages_fts MATCH ?) OR " : ""}exact_words((SELECT p.packed FROM passages p WHERE p.id = passages_fts.rowid), ?, '[]') > 0)` : ""}),`}
         best(id, t, s, pages, k) AS MATERIALIZED (SELECT id, ${text("id")}, s, count(id) OVER (PARTITION BY ${text("id")}), row_number() OVER (PARTITION BY ${text("id")} ORDER BY s, id) FROM hits),
         -- The page that ranked the notice comes first, and stands for its file.
         placed(n, file, id, pages, k) AS MATERIALIZED (SELECT l.n, l.file, CASE WHEN ${text("c.id")} = b.t THEN c.id ELSE b.id END, b.pages, row_number() OVER (PARTITION BY l.n ORDER BY coalesce(${text("c.id")} = b.t, 0) DESC, b.s, l.file)
           FROM best b CROSS JOIN listed l ON l.t = b.t CROSS JOIN chosen c ON c.n = l.n WHERE b.k = 1),
-        shown(id, snip) AS MATERIALIZED (${signed ? `SELECT i.id, exact_snippet(q.packed, ?, '', '', '${CUT}', ${SNIPPET_WORDS}) FROM (SELECT DISTINCT id FROM placed WHERE k <= ?) i CROSS JOIN passages q ON q.id = i.id`
+        shown(id, snip) AS MATERIALIZED (${read ? `SELECT i.id, exact_snippet(q.packed, ?, '', '', '${CUT}', ${SNIPPET_WORDS}) FROM (SELECT DISTINCT id FROM placed WHERE k <= ?) i CROSS JOIN passages q ON q.id = i.id`
           : `SELECT p.id, snippet(passages_fts, 0, '', '', '${CUT}', ${SNIPPET_WORDS}) FROM ${pagesOf("(SELECT DISTINCT id FROM placed WHERE k <= ?) p")} WHERE passages_fts MATCH ?`})
       SELECT p.n AS notice_id, p.file, p.pages, f.filename, f.status, f.chars, s.snip, q.page, q.at, CASE WHEN s.id IS NOT NULL THEN unpack(q.packed) END AS text
       FROM placed p CROSS JOIN notice_files f ON f.notice_id = p.n AND f.file = p.file LEFT JOIN shown s ON s.id = p.id AND p.k <= ? LEFT JOIN passages q ON q.id = s.id
       ORDER BY p.n, p.k`)
-      .bind(JSON.stringify(results.map(({notice_id, id}) => [notice_id, id])), ...again.params, ...(signed ? [hows, ...(unsigned.length ? [anyOf(unsigned)] : []), hows, filesShown] : [any, filesShown, any]), filesShown).all<Row>();
+      .bind(JSON.stringify(results.map(({notice_id, id}) => [notice_id, id])), ...again.params, ...(signed ? [hows, ...(unsigned.length ? [anyOf(unsigned)] : []), hows, filesShown] : numbers.length ? [any, ...(wordsOnly.length ? [anyOf(wordsOnly)] : []), numberHows, hows, filesShown] : [any, filesShown, any]), filesShown).all<Row>();
     return {...answer, notices: results.flatMap((found): AcrossNotice[] => {
       const its = files.filter(({notice_id}) => notice_id === found.notice_id);
       // Here every page of a file was looked at: one of those not looked at before can have what is to be left out.

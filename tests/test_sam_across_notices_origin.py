@@ -3,6 +3,8 @@
 The Worker's own tests ask SQLite, which takes anything. The server refuses tables and functions it does not list, and then a
 backup answers, or, for archived notices, nothing does."""
 import datetime as dt
+import functools
+import hashlib
 import importlib.util
 import json
 import sqlite3
@@ -196,6 +198,67 @@ def test_short_codes_and_numbers_are_whole_and_hidden_pages_are_not_searched(ser
     assert [one for one in answers if one["refused"] or one["error"]] == []
     across, inside = ([bool(one["ids"]) for one in answers[half::2]] for half in (0, 1))
     assert dict(zip(cases, across)) == dict(zip(cases, inside)) == cases
+
+
+GROUPED = "Ceiling $1,250,000 or 250,000 with $500,000 and 675,008.12 in all."
+WHOLE = {"250": ["250 gallons", "qty 250", "It is 250.", "250, 300 and 400", "(250)", "$250", "250.00", "250%", "250-300", "250\u2013300", "a list of 2026,250 units"],
+         '"250 gallons"': ["250 gallons", "250\ngallons"], "250.00": ["$250.00"], "1449": ["SF-1449", "SF 1449"], "SF-1449": ["SF 1449"], "52.211-12": ["FAR 52.211-12"], "2026": ["March 3, 2026", "12/31/2026"],
+         "31": ["12/31/2026"], "22202": ["Arlington, VA 22202"], "20120": ["VA 22202-20120"], "541512": ["NAICS 541512"], "555-0123": ["(202) 555-0123"], "202": ["(202) 555-0123"], "800-171": ["NIST SP 800-171"],
+         "171": ["NIST SP 800-171"], "440-RS024-8": ["P/N 440-RS024-8"], "440": ["P/N 440-RS024-8"], "000": ["PIN 000."], "12": ["12 of them"]}
+
+
+@pytest.mark.parametrize("knows", [True, False])
+def test_a_number_is_not_found_as_part_of_one_with_commas(server, tmp_path, monkeypatch, knows):
+    index = _index_module()
+    writer = index._Writer(tmp_path / "index.sqlite")
+    typed = [(words, text) for words, texts in WHOLE.items() for text in texts]
+    for text in sorted({text for _, text in typed}):
+        # Each in a notice of its own, beside a number with commas.
+        writer.put(hashlib.md5(text.encode()).hexdigest(), "2026", [{"filename": "a.txt", "status": "ok", "text": f"{GROUPED}\n{text}"}])
+    grouped = "9f" * 16
+    writer.put(grouped, "2026", [{"filename": "a.txt", "status": "ok", "text": GROUPED}])
+    writer.finish()
+    writer.db.close()
+    notice = {text: hashlib.md5(text.encode()).hexdigest() for _, text in typed}
+    with sqlite3.connect(tmp_path / "notices.sqlite") as db:
+        for place, one in enumerate([grouped, *dict.fromkeys(notice.values())]):
+            row = {"notice_id": one, "title": "x", "solicitation_number": f"N-{one}", "notice_type": "Solicitation", "naics_code": "332420", "is_latest": 1, "row_hash": "h", "posted_date": day(1), "posted_at": f"{day(1)} 10:00:{place:02}"}
+            db.execute(f"INSERT INTO opportunities ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", list(row.values()))
+    if not knows:  # as a server from before this function: the search is made without it
+        monkeypatch.setattr(sqlite3, "connect", functools.partial(sqlite3.connect, factory=_WithoutTextHas))
+    more = {"naics_codes": ["332420"], "limit": 50}
+    words = [*WHOLE, "500", "008", "675", "1", '-"250" ceiling', '"or 250"']
+    across = dict(zip(words, search(server, [{"keywords": one, **more} for one in words])))
+    assert [one for one in across.values() if one["error"]] == []
+    for one, text in typed:
+        assert notice[text] in across[one]["ids"], (one, text)
+    if not knows:
+        assert all("text_has" in refused for one in across.values() for refused in one["refused"]) and grouped in across["250"]["ids"]
+        return
+    assert [one["refused"] for one in across.values() if one["refused"]] == []
+    assert [one for one in words if grouped in across[one]["ids"]] == ['-"250" ceiling']
+    assert all(across[one]["total"] == 0 for one in ("500", "008", "675", "1", '"or 250"'))
+    assert not {notice[text] for text in WHOLE["250"]} & set(across['-"250" ceiling']["ids"])
+
+    with_250 = [text for text in notice if "250" in text]
+    both = {"$500,000 250 ceiling": len(with_250), '$500,000 -"250"': len(notice) + 1 - len(with_250), '"250 gallons" 250 ceiling -bond': 2,
+            '250 ceiling "in all" -"$900" -"300"': len([text for text in with_250 if "300" not in text])}
+    answers = search(server, [{"keywords": one, **more, "include_archived": True} for one in both])
+    assert [(one["refused"], one["error"]) for one in answers] == [([], None)] * len(both)
+    assert {one["args"]["keywords"]: one["total"] for one in answers} == both
+
+    inside = search(server, [{"keywords": f'{one} ceiling "$500,000"', "solicitation_number": f"N-{notice[text]}"} for one, text in typed]
+                    + [{"keywords": '250 000 500 12 008 675 "$1,250,000" 250,000', "solicitation_number": f"N-{grouped}"}])
+    assert [one for one in inside if one["refused"] or one["error"]] == []
+    for (one, text), answer in zip(typed, inside):
+        assert answer["words"][one.strip('"')] == 1 and answer["words"]["$500,000"] == 1, (one, text)
+    assert inside[-1]["words"] == {"250": 0, "000": 0, "500": 0, "12": 0, "008": 0, "675": 0, "$1,250,000": 1, "250,000": 1}
+
+
+class _WithoutTextHas(sqlite3.Connection):
+    def create_function(self, name, *args, **more):
+        if name != "text_has":
+            super().create_function(name, *args, **more)
 
 
 def test_the_index_shows_a_text_as_get_opportunity_does():

@@ -320,7 +320,9 @@ def _wording(marked: str) -> str:
 # deploy/sam-gov/src/attachment-search.ts): their words, each with its other spellings, and what is between, before and after them,
 # where a space stands for anything that is no letter or digit.
 # Two more keys: `joins`, in place of the gaps, has "(", ")" and "-" where a short code has to have them (8(a), A-10), and with `number` a
-# number is a whole one, as it is with a symbol: 675,008.12 is not in 2,675,008.12.
+# number is a whole one, as it is with a symbol: 675,008.12 is not in 2,675,008.12. With `group`, on a number without commas, a match is
+# none where it is only part of a number with commas (_GROUPED): 250 is not in 250,000 or 1,250. The index finds such a word by itself, so these
+# terms are also found where the index has a text's words otherwise than written (_any_form).
 _WORD_CHAR, _OTHER_CHAR = r"[^\W_]", r"[\W_]"
 _HYPHEN = "[-\u00ad\u2010-\u2015\u2212]"
 _LIGATURE = re.compile("ff[il]?|f[il]")
@@ -371,6 +373,45 @@ def _spelled(word: str) -> str:
     return _LIGATURE.sub(lambda found: _LIGATURES[found[0]], re.escape(word))
 
 
+@functools.lru_cache(maxsize=None)
+def _single_forms() -> dict[str, str]:
+    """For a letter or digit, the single characters that stand for it, as \u00b2 does for 2."""
+    forms: dict[str, str] = {}
+    for char, plain in _single_characters()[1].items():
+        if len(plain) == 1 and len(char.lower()) == 1:
+            forms[plain.lower()] = forms.get(plain.lower(), "") + char.lower()
+    return forms
+
+
+def _any_form(word: str) -> str:
+    """A pattern for a word in every form that indexed_words (sam_attachments_index.py) reads as it."""
+    out, at, forms = [], 0, _single_forms()
+    while at < len(word):
+        joined = _LIGATURE.match(word, at)
+        out.append(_LIGATURES[joined[0]] if joined else f"[{re.escape(word[at] + forms.get(word[at], ''))}]")
+        at += len(joined[0]) if joined else 1
+    return f"(?:{JOINED})?".join(out)
+
+
+# A number with commas, and its decimals. Not the end of a list such as 2026,250,300 or 52.219,252.
+_GROUPED = re.compile(r"(?<![0-9])(?<![0-9][.,])([0-9]{1,3}(?:,[0-9]{3})+)(?![0-9])(?:\.[0-9]+)?")
+
+
+_COMMA_NUMBER = frozenset("0123456789,.")
+
+
+def _part_of_number(text: str, start: int, end: int) -> bool:
+    """Whether a match begins or ends inside a number with commas."""
+    if not (start and text[start - 1] in ",.") and text[end:end + 1] != ",":
+        return False
+    lo, hi = start, end
+    while lo and text[lo - 1] in _COMMA_NUMBER:
+        lo -= 1
+    while hi < len(text) and text[hi] in _COMMA_NUMBER:
+        hi += 1
+    return any(found.start() < start < found.end() or found.start() < end < found.end(1) for found in _GROUPED.finditer(text, lo, hi))
+
+
 def _signs(run: str) -> str:
     return run[:1] if run[:1] == "&" else run[:SYMBOL_RUN]
 
@@ -379,12 +420,13 @@ class _Term:
     def __init__(self, how: dict[str, Any]) -> None:
         words, gaps = [[_fold(word) for word in forms] for forms in how["words"]], how.get("joins") or how["gaps"]
         first, last = gaps[0], gaps[-1]
-        joins = bool(how.get("joins"))
+        joins, self.group = bool(how.get("joins")), bool(how.get("group"))
+        spelled = _any_form if self.group else _spelled
         symbols = any(gap.strip() for gap in gaps) or bool(how.get("number"))
         # With a symbol, a number is a whole one: 50% is not in 0.50%, nor $5,000 in $5,000,000.
         find = _between(first) if first else f"(?<!{_WORD_CHAR})" + (r"(?<!\d[.,])" if symbols and words[0][0][0].isdigit() else "")
         for place, forms in enumerate(words):
-            find += f"(?:{'|'.join(_spelled(form) for form in sorted(forms, key=len, reverse=True))})"
+            find += f"(?:{'|'.join(spelled(form) for form in sorted(forms, key=len, reverse=True))})"
             if place + 1 < len(words):
                 find += _between(gaps[place + 1]) if gaps[place + 1].strip() else f"{_OTHER_CHAR}+"
         if last:
@@ -396,7 +438,11 @@ class _Term:
         # with the symbols that touch it.
         self.mark = b"" if joins else max((run[0] for gap in gaps for run in re.finditer(r"([^ ])\1*", gap)), key=len, default="").encode()
         touching = lambda gap: "" if joins or "&" in gap else gap
-        written = [len(forms) == 1 and not _LIGATURE.search(forms[0]) for forms in words]  # in one way only
+        self.number = None
+        if self.group and len(words) == 1 and re.fullmatch("[0-9]+", words[0][0]):
+            # The number first: Python looks for plain text much faster than for what is before it.
+            self.number = re.compile(rb"%b(?![0-9A-Za-z])(?<![0-9A-Za-z]%b)" % ((words[0][0].encode(),) * 2))
+        written = [len(forms) == 1 and not (_LIGATURE.search(forms[0]) or self.group and not forms[0].isdigit()) for forms in words]  # in one way only
         whole = [touching(gaps[i].rpartition(" ")[2]) + forms[0] + touching(gaps[i + 1].partition(" ")[0]) for i, forms in enumerate(words) if written[i]]
         self.piece = max(whole, key=lambda piece: (any(not char.isalnum() for char in piece), len(piece)), default="")
 
@@ -432,9 +478,11 @@ class _Term:
         return list(self._own_spans(folded))
 
     def _own_spans(self, folded: str) -> Iterator[tuple[int, int]]:
-        """Without those that start in the next page's first words."""
-        end = folded.find(PAGE_END)
-        return self._spans(folded) if end < 0 else itertools.takewhile(lambda span: span[0] < end, self._spans(folded))
+        """Without those that start in the next page's first words, or are only part of a number."""
+        end, spans = folded.find(PAGE_END), self._spans(folded)
+        if self.group:
+            spans = (span for span in spans if not _part_of_number(folded, *span))
+        return spans if end < 0 else itertools.takewhile(lambda span: span[0] < end, spans)
 
     def _spans(self, folded: str) -> Iterator[tuple[int, int]]:
         if self.piece not in folded:
@@ -456,6 +504,24 @@ class _Term:
 
     def is_in(self, folded: str) -> bool:
         return next(self._own_spans(folded), None) is not None
+
+    def is_in_raw(self, raw: bytes) -> bool:
+        """The same of a text not yet read as text. A number by itself is nearly always found, or not, without that."""
+        if self.number:
+            text, unsure = None, b"\xef\xbc" in raw or b"\xf0\x9d\x9f" in raw  # digits of another width or type
+            for found in self.number.finditer(raw, 0, len(raw) if (end := raw.find(b"\x1d")) < 0 else end):
+                before, after = raw[found.start() - 1:found.start()], raw[found.end():found.end() + 1]
+                if before > b"\x7f" or after > b"\x7f":  # part of a letter, or of a dash or space
+                    unsure = True
+                elif before not in (b",", b".") and after != b",":
+                    return True
+                else:
+                    text = text or raw.decode("latin-1")
+                    if not _part_of_number(text, *found.span()):
+                        return True
+            if not unsure:
+                return False
+        return self.may_be_in(raw) and self.is_in(_fold(raw.decode("utf-8")))
 
 
 @functools.lru_cache(maxsize=256)
@@ -521,6 +587,22 @@ def _exact_words(packed: bytes, wanted: str, unwanted: str, seen: _Seen | None =
                 seen[term, packed] = spans
                 has |= bit
     return has
+
+
+def _text_has(known: set[tuple[int, int | None, str]], text: int, which: int | None, hows: str, packed: bytes | None) -> int:
+    """Whether a text has a passage with one of some terms, or, without `which`, one with all of them, asked of one passage after another.
+    Without `packed`: whether one asked before had it, so that the text's others need not be read. A passage read for one term is
+    looked through for the others too."""
+    asked = (text, which, hows)
+    if packed is None or asked in known:
+        return int(asked in known)
+    raw, terms = zlib.decompress(packed), _terms(hows)
+    if which is None:
+        if all(term.is_in_raw(raw) for term in terms):
+            known.add(asked)
+    else:
+        known.update((text, place, hows) for place, term in enumerate(terms) if (text, place, hows) not in known and term.is_in_raw(raw))
+    return int(asked in known)
 
 
 def _exact_text(text: str | None, how: str | None) -> int:
@@ -756,6 +838,7 @@ def _index_connection() -> sqlite3.Connection:
                                       ("exact_spans", 3, _exact_spans), ("exact_rank", 3, functools.partial(_exact_rank, seen=seen)),
                                       ("exact_snippet", 6, functools.partial(_exact_snippet, seen=seen))):
             conn.create_function(name, takes, function, deterministic=True)
+        conn.create_function("text_has", 4, functools.partial(_text_has, set()))
         conn.set_authorizer(_authorizer(INDEX_ALLOWED_TABLES))
     except BaseException:
         conn.close()
