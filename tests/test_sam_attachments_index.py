@@ -6,6 +6,7 @@ import json
 import os
 import sqlite3
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -247,6 +248,44 @@ def test_the_worker_tests_search_an_index_made_by_this_code(served):
     assert holds(path) == holds(served.live)
 
 
+def test_the_wording_around_a_match():
+    pytest.importorskip("starlette")
+    srv = load("sam_history_server_wording_test", ROOT / "deploy/origin/sam-history/server.py")
+
+    def wording(text):
+        """The match is between < and >."""
+        said = srv._wording(text.replace("<", srv.MATCH_OPEN).replace(">", srv.MATCH_CLOSE))
+        assert said[0] in " x" and len(said) in (13, 25, 37), said
+        return said[0] == "x", [said[at:at + 12] for at in range(1, len(said), 12)]
+
+    before, after = "one two three four five six seven eight", "nine ten eleven twelve alpha beta gamma delta"
+    aside, (beside, left, right) = wording(f"{before} <drone> {after}")
+    assert not aside and len({beside, left, right}) == 3
+    # Numbers, case, punctuation, and what is further off make no difference; nor does a second match.
+    assert wording(f"Zero. One, two 3 THREE four-five six (seven) 8.1 eight: <DRONE> nine ten, eleven 12 twelve; alpha beta gamma <drone> delta more")[1][0] == beside
+    assert wording(f"zero {before} <drone> {after} more")[1] == [beside, left, right]
+    # One side alone is enough to share a key.
+    assert wording(f"{before} <drone> other words come after it here in this one")[1][1] == left
+    assert wording(f"other words come before it here in this one <drone> {after}")[1][2] == right
+    # Few words on a side: only the key of both. One on the other side is not taken for it.
+    assert len(wording("<drone> pilot")[1]) == 1 and wording("<drone> pilot")[1] != wording("pilot <drone>")[1]
+    assert wording("")[1]
+
+    for unticked in ("[ ] (2) Women-owned <small business> concern", "\u2610 <drone>", "\u25a1 a certified <drone>", "( ) <drone>", "____ (1) The offeror is a <drone> maker"):
+        assert wording(unticked)[0], unticked
+    for ticked in ("[X] (2) Women-owned <small business> concern", "\u2612 <drone>", "[ ] one two three four five <drone>", "drone() <drone>", "a drone_ is a <drone>"):
+        assert not wording(ticked)[0], ticked
+    for address in ("C:\\work\\<drone>\\plans", "www.<drone>.example", "help@<drone>", "<drone>@example.com", "my_<drone>"):
+        assert wording(address)[0], address
+    assert not wording("The end. <drone>. Next")[0]
+
+    # Forms have lines of thousands of underscores and dots. A search holds the server's only slot, and Python, meanwhile.
+    started = time.monotonic()
+    for long in ("_" * 8000 + ":", "__ " + "1." * 4000 + ":", "__" + "(" * 8000, "[ " * 4000, "__" + " " * 8000 + ":"):
+        srv._wording(f"{long} {srv.MATCH_OPEN}x{srv.MATCH_CLOSE} {long}")
+    assert time.monotonic() - started < 1
+
+
 def test_the_query_server_answers_from_it(served, tmp_path, monkeypatch):
     pytest.importorskip("starlette")
     srv = load("sam_history_server_index_test", ROOT / "deploy/origin/sam-history/server.py")
@@ -290,6 +329,23 @@ def test_the_query_server_answers_from_it(served, tmp_path, monkeypatch):
     # At a cut the phrase is in both passages, and counts in one.
     assert [len(json.loads(row["spans"])) for row in cut] == [0, 2]
     assert ask("SELECT o.naics_code FROM notices x JOIN opportunities o ON o.notice_id = x.notice_id") == (200, {"results": [{"naics_code": "541512"}]})
+
+    # What tells two passages apart, for the ranking. Asked of the notices, it is a refused query, as from an older server.
+    worded = "SELECT wording(snippet(passages_fts, 0, '[1102tools:<]', '[1102tools:>]', '', 64)) AS w FROM passages_fts WHERE passages_fts MATCH ?"
+    status, answer = ask(worded, '"zero trust"')
+    assert status == 200 and [len(row["w"]) for row in answer["results"]] == [13, 37, 25], answer
+    assert ask("SELECT wording('x')", headers=()) == (400, {"error": "no such function: wording"})
+
+    # Titles, of archived notices too once there is an archive.
+    titled = "SELECT o.notice_id AS n FROM {0}_fts f CROSS JOIN {0} o ON o.rowid = +f.rowid WHERE {0}_fts MATCH '{{title}} : ' || ?"
+    assert ask(titled.format("opportunities"), '("x")') == (200, {"results": [{"n": A}]})
+    assert ask(titled.format("archived_opportunities"), '("hangar")')[0] == 400
+    with sqlite3.connect(tmp_path / "sam-history.sqlite") as db:
+        db.executescript((ROOT / "deploy/sam-gov/history-schema.sql").read_text())
+        db.execute("INSERT INTO archived_opportunities (notice_id, title, posted_date, archived_on, source_file, row_hash) VALUES (?, 'Hangars', '2026-10-01', '2026-11-01', 'f', 'h')", (B,))
+    monkeypatch.setattr(srv, "DB_PATH", str(tmp_path / "sam-history.sqlite"))
+    assert ask(titled.format("archived_opportunities"), '("hangar")') == (200, {"results": [{"n": B}]})
+    assert ask("DELETE FROM archived_opportunities_fts")[0] == 400
 
     # Without the header the same path is the notices', and neither reads the other's tables.
     assert ask("SELECT count(notice_id) AS n FROM opportunities", headers=())[1] == {"results": [{"n": 1}]}

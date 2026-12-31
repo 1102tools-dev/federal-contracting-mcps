@@ -13,7 +13,7 @@ import {HANDLERS, searchAttachments} from "../src/tools.ts";
 import {A, B, bundles, C, D, E, origin} from "./attachment-index.ts";
 
 const NOW = new Date("2026-12-30T12:00:00Z");
-const [BARE, OLD] = ["1".repeat(32), "2".repeat(32)];
+const [BARE, OLD] = ["ab".repeat(16), "cd".repeat(16)];
 
 function notices() {
   const sqlite = new DatabaseSync(":memory:");
@@ -140,7 +140,7 @@ test("the tool answers through the server, and get_data_status says what it cove
   const empty = {prepare: () => ({bind: () => ({all: async () => ({results: []})})})} as any;
   const covers = async (index: any) => ((await HANDLERS.get_data_status(db, {}, empty, undefined, undefined, undefined, bucket(), undefined, index)) as any).attachments.search;
   const {notices_with_text, files_with_text, available} = await covers(origin());
-  assert.deepEqual([available, notices_with_text, files_with_text], [true, 5, 9]);
+  assert.deepEqual([available, notices_with_text, files_with_text], [true, 17, 26]);
   assert.deepEqual(await covers(down), {available: false, note: ATTACHMENT_SEARCH_UNAVAILABLE});
 });
 
