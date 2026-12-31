@@ -138,3 +138,12 @@ def test_no_query_of_a_search_by_solicitation_number_is_refused(server, tmp_path
     [found, none, earlier] = search(server, [{"keywords": word, "solicitation_number": "W9124M27QA007"} for word in ('"zero trust"', "hovercraft")] + [{"keywords": "hovercraft", "solicitation_number": "W9124M27QA007", "include_earlier_versions": True}])
     assert [(one["refused"], one["error"]) for one in (found, none, earlier)] == [([], None)] * 3
     assert (found["found"], found["total"], none["found"], none["total"]) == ([["a", False], ["d", True]], 2, [], 0)
+
+
+def test_no_query_about_versions_posted_in_the_same_second_is_refused(server, tmp_path):
+    with sqlite3.connect(tmp_path / "notices.sqlite") as db:
+        db.execute("UPDATE opportunities SET solicitation_number = 'SOL-TWINS', posted_at = ?, is_latest = notice_id = ? WHERE notice_id IN (?, ?)", (f"{day(5)} 10:00:00", B, A, B))
+    asked = [{"solicitation_number": "SOL-TWINS"}, {"solicitation_number": "SOL-TWINS", "include_earlier_versions": True}, {"notice_id": A}, {"notice_id": B}]
+    answers = search(server, [{"keywords": '"zero trust"', **one} for one in asked])
+    assert [(one["refused"], one["error"]) for one in answers] == [([], None)] * 4
+    assert [one["found"] for one in answers] == [[["a", False]]] * 3 + [[]]

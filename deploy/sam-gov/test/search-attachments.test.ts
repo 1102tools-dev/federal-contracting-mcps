@@ -9,6 +9,7 @@ import {attachmentPassageContext, clearAttachmentBundleCache, IMAGE_PAGE_TEXT} f
 import {boxHealth} from "../src/box-first.ts";
 import {handleMessage} from "../src/index.ts";
 import {HistoryOriginError} from "../src/remote-sqlite.ts";
+import {sameSecondKey, sameSecondVersions} from "../src/same-second.ts";
 import {HANDLERS, searchAttachments} from "../src/tools.ts";
 import {A, B, bundles, C, D, E, N1, N2, N3, N4, N5, N6, N7, N8, origin, PLAIN, SCANNED, shownText, SIGNS} from "./attachment-index.ts";
 
@@ -184,15 +185,103 @@ test("a shared solicitation number: with text only in earlier versions, the answ
     const all = await ask({keywords: "insurance", include_earlier_versions: true});
     assert.ok(all.total_matches > 0 && !all.notes.some((said: string) => said.includes("include_earlier_versions")));
   }
-  // An archived earlier version counts, and one without text or beside a current notice that has text is not mentioned.
+  // An archived earlier version counts, and one without text is not mentioned.
   const old = sharing({...current, [D]: {posted: "2026-10-01", type: "Solicitation", latest: 0}});
   assert.equal((await old.ask({keywords: "quantum"}, {archived: true})).notes[0], cases[0][1]);
   const bare = await sharing({...current, [OLD]: {posted: "2026-12-01", type: "Solicitation", latest: 0}}).ask({keywords: "insurance"});
   assert.ok(none(bare) && !bare.notes.some((note: string) => note.includes("include_earlier_versions")));
-  const both = await sharing({[B]: {posted: "2026-12-28", type: "Solicitation"}, ...first}).ask({keywords: "hovercraft"});
-  assert.ok(!both.notes.some((note: string) => note.includes("include_earlier_versions")));
   // A current notice too old for the index does not turn it into an error.
   assert.equal((await sharing({[BARE]: {posted: "2026-08-01", type: "Solicitation"}, ...first}).ask({keywords: "insurance"})).notes[0], cases[0][1]);
+});
+
+test("a shared solicitation number: text only an earlier version has is mentioned beside current notices that were searched", async () => {
+  const hints = (found: any) => found.notes.filter((note: string) => note.includes("include_earlier_versions"));
+  const older: Shared = {[A]: {posted: "2026-12-10", type: "Solicitation", latest: 0}};
+  const beside = [
+    [{[B]: {posted: "2026-12-28", type: "Solicitation"}, ...older}, "An earlier version of this notice has attachment text. Set include_earlier_versions to true to search it."],
+    [{[BARE]: {posted: "2026-12-28", type: "Solicitation"}, [E]: {posted: "2026-11-01", type: "Presolicitation"}, ...older}, "An earlier version of one of these notices has attachment text. Set include_earlier_versions to true to search it."],
+    [{[B]: {posted: "2026-12-28", type: "Solicitation"}, [E]: {posted: "2026-11-01", type: "Presolicitation"}, ...older}, "An earlier version of one of these notices has attachment text. Set include_earlier_versions to true to search it."],
+  ] as [Shared, string][];
+  for (const [shared, note] of beside) {
+    const {ask, index} = sharing(shared);
+    const found = await ask({keywords: '"zero trust architecture"'});
+    assert.deepEqual([found.total_matches, hints(found)], [0, [note]]);
+    assert.equal(index.asked.length, 5, "one request");
+    assert.deepEqual(hints(await ask({keywords: '"zero trust architecture"', include_earlier_versions: true})), []);
+  }
+  // B's only text is one of A's: nothing in it was left unsearched.
+  assert.deepEqual(hints(await sharing({[A]: {posted: "2026-12-20", type: "Solicitation"}, [B]: {posted: "2026-12-10", type: "Solicitation", latest: 0}}).ask({keywords: "insurance"})), []);
+});
+
+test("versions posted in the same second: a solicitation number searches both, whichever has the files", async () => {
+  // 36C25926Q0880: a presolicitation with a file, the solicitation labeled latest with none, and its twin with them all.
+  const posted = "2026-12-20", type = "Solicitation";
+  const {ask, index} = sharing({[E]: {posted: "2026-12-01", type: "Presolicitation"}, [BARE]: {posted, type}, [A]: {posted, type, latest: 0}});
+  for (const archived of [false, true]) {
+    index.asked.length = 0;
+    const found = await ask({keywords: '"zero trust architecture"'}, {archived});
+    assert.deepEqual([found.total_matches, found.results.map(({notice_id, superseded_by_newer_version}: any) => [notice_id, superseded_by_newer_version])], [1, [[A, undefined]]]);
+    assert.equal(found.notes[0], "3 notices share this solicitation number; the 2 with searchable attachment text were all searched.");
+    assert.ok(!found.notes.some((note: string) => /include_earlier_versions|newer version|No attachments/.test(note)), JSON.stringify(found.notes));
+    assert.equal(index.asked.length, 6, "one request, and the text of what was found");
+  }
+  // The twin alone has text.
+  const alone = await sharing({[BARE]: {posted, type}, [A]: {posted, type, latest: 0}}).ask({keywords: '"zero trust architecture"'});
+  assert.deepEqual([alone.results[0].notice_id, alone.results[0].superseded_by_newer_version], [A, undefined]);
+  assert.equal(alone.notes[0], "2 notices share this solicitation number; the 1 with searchable attachment text was searched.");
+  assert.ok(!alone.notes.some((note: string) => note.includes("newer version")));
+  // An archived twin of an active notice, as get_opportunity has it.
+  const old = await sharing({[BARE]: {posted: "2026-10-01", type}, [D]: {posted: "2026-10-01", type, latest: 0}}).ask({keywords: "quantum"}, {archived: true});
+  assert.deepEqual(old.results.map(({notice_id}: any) => notice_id), [D]);
+});
+
+test("versions posted in the same second: with text in both, each is a result and a file they share is searched once", async () => {
+  const posted = "2026-12-20", type = "Solicitation";
+  const {ask, index} = sharing({[A]: {posted, type}, [E]: {posted, type, latest: 0}});
+  const found = await ask({keywords: "insurance"});
+  assert.deepEqual([found.total_matches, found.results.map(({notice_id}: any) => notice_id)], [2, [A, E]]);
+  assert.equal(found.notes[0], "2 notices share this solicitation number; the 2 with searchable attachment text were all searched.");
+  assert.equal(index.asked.filter(sql => sql.includes("match_spans")).length, 1);
+  // Each count is the notice's own, as by its notice_id.
+  for (const {notice_id, attachments} of found.results) {
+    const [own] = (await ask({keywords: "insurance", solicitation_number: undefined, notice_id})).results;
+    assert.deepEqual(attachments.map(({passages_found, matches_by_word}: any) => [passages_found, matches_by_word]), own.attachments.map(({passages_found, matches_by_word}: any) => [passages_found, matches_by_word]));
+  }
+});
+
+test("versions posted in the same second: a notice_id searches that one, and names the other when it has text", async () => {
+  const posted = "2026-12-20", type = "Solicitation";
+  const {ask, index} = sharing({[E]: {posted: "2026-12-01", type: "Presolicitation"}, [BARE]: {posted, type}, [A]: {posted, type, latest: 0}});
+  const by = (notice_id: string, on = ask) => on({keywords: '"zero trust architecture"', solicitation_number: undefined, notice_id});
+  const twin = (id: string) => `Another version of this notice (${id}) was posted in the same second (2026-12-20T10:00:00-05:00) and has searchable attachment text; SAM.gov's file does not say which one is newer, so search it too, by its notice_id.`;
+  const labeled = await by(BARE);
+  assert.deepEqual([labeled.total_matches, labeled.notes[0]], [0, twin(A)]);
+  assert.match(labeled.notes[1], /^No attachments were found for this notice\./);
+  assert.equal(index.asked.length, 5, "one request");
+  // The twin: found, and not called superseded. The other has no text, so what is said is get_opportunity's own sentence.
+  const other = await by(A);
+  assert.deepEqual([other.results[0].notice_id, other.results[0].superseded_by_newer_version], [A, undefined]);
+  assert.deepEqual(other.notes.filter((note: string) => /same second|newer version/.test(note)), [`Another version of this notice (${BARE}) was posted in the same second (2026-12-20T10:00:00-05:00) and is labeled the latest version, but SAM.gov's file does not say which one is newer; this one may be the current version. Compare both on SAM.gov.`]);
+  assert.ok(!(await by(E)).notes.some((note: string) => note.includes("same second")));
+  // Both have text: each names the other.
+  const both = sharing({[A]: {posted, type}, [E]: {posted, type, latest: 0}}).ask;
+  for (const [id, its] of [[A, E], [E, A]]) assert.deepEqual((await by(id, both)).notes.filter((note: string) => /same second|newer version/.test(note)), [twin(its)]);
+});
+
+test("versions posted in the same second: the query's rule is get_opportunity's", () => {
+  const db = new DatabaseSync(":memory:");
+  const base = {notice_id: "a", solicitation_number: "S-1", posted_at: "2026-12-20 10:00:00", notice_type: "Solicitation", award_number: null, awardee: null};
+  const award = {...base, notice_type: "Award Notice", award_number: "W1", awardee: "ACME"};
+  const pairs: [object, object][] = [
+    [base, base], [base, {...base, solicitation_number: "s-1"}], [base, {...base, posted_at: "2026-12-20 10:00:01"}], [base, {...base, notice_type: "Presolicitation"}],
+    [base, {...base, award_number: "W1"}], [{...base, posted_at: null}, {...base, posted_at: null}], [{...base, posted_at: ""}, {...base, posted_at: ""}],
+    [award, award], [award, {...award, award_number: "W2"}], [award, {...award, awardee: null}], [{...award, awardee: null}, {...award, awardee: null}],
+  ];
+  for (const [one, other] of pairs) {
+    const row = (of: object) => `(SELECT ${Object.entries(of).map(([key, value]) => `${value === null ? "NULL" : `'${value}'`} AS ${key}`).join(", ")})`;
+    const {same} = db.prepare(`SELECT coalesce(${sameSecondKey("o")} = ${sameSecondKey("t")}, 0) AS same FROM ${row(one)} o, ${row(other)} t`).get() as any;
+    assert.equal(Boolean(same), sameSecondVersions(one, [{...other, notice_id: "b"}]).length === 1, JSON.stringify([one, other]));
+  }
 });
 
 test("a shared solicitation number: with no attachments under it, the answer names the newest notice", async () => {

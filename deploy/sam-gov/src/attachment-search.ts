@@ -5,6 +5,7 @@
 import {boxHealth, noticesOriginEnabled} from "./box-first.ts";
 import {ToolError, type Database, type Statement} from "./public-types.ts";
 import {createRemoteHistoryDb, HistoryOriginError, originUnreachable} from "./remote-sqlite.ts";
+import {sameSecondKey} from "./same-second.ts";
 
 type Row = Record<string, any>;
 type BoxEnv = Parameters<typeof noticesOriginEnabled>[0];
@@ -247,17 +248,26 @@ interface InsideAsked {
 }
 
 /** Every passage with any of the words in one notice's attachments. At most MAX_INSIDE_WORDS words.
- * A minus leaves out passages that show the word, not whole files. */
-export async function insideNotice(db: Database | undefined, asked: InsideAsked & {noticeId: string}): Promise<({state: "ok"} & Inside) | Unavailable> {
+ * A minus leaves out passages that show the word, not whole files. `others` are notices not to search: others_with_text are
+ * those of them that have text in the index. */
+export async function insideNotice(db: Database | undefined, asked: InsideAsked & {noticeId: string; others?: string[]}): Promise<({state: "ok"; others_with_text?: string[]} & Inside) | Unavailable> {
   const notice = asked.noticeId.toLowerCase();
-  return attempt(db, async db => (await lookInside(db, asked, {sql: "?", params: [notice]}, () => [notice])).of(notice));
+  const others = asked.others ?? [];
+  return attempt(db, async db => {
+    let withText: string[] = [];
+    const looked = await lookInside(db, asked, {sql: "?", params: [notice]}, ([held]) => {
+      withText = (held?.results ?? []).map(({notice_id}) => notice_id);
+      return [notice];
+    }, others.length ? [db.prepare(`SELECT DISTINCT notice_id FROM notice_files WHERE notice_id IN (${others.map(() => "?").join(", ")}) AND text_id IS NOT NULL ORDER BY notice_id`).bind(...others)] : []);
+    return {...looked.of(notice), ...(withText.length ? {others_with_text: withText} : {})};
+  });
 }
 
 export interface InsideShared {
   index_updated_at: string | null;
   /** How many notices have the solicitation number, in the index or not. Earlier versions count only when asked for. */
   sharing: number;
-  /** Earlier versions left out that have text in the index. */
+  /** Earlier versions left out that have text in the index which none of the notices searched has. */
   earlier_with_text: number;
   /** The newest of them all. */
   newest: string | null;
@@ -267,29 +277,41 @@ export interface InsideShared {
 
 /** The same in the attachments of every notice that has a solicitation number, in one search of the index. `forms`: the
  * number's spellings. `columns` are read from `o`, a notice, posted_at among them. With `archivedSince`, also archived notices
- * posted since then: the index has none from before its window. Earlier versions of a notice are left out unless `earlier`. */
+ * posted since then: the index has none from before its window. Earlier versions of a notice are left out unless `earlier`; one
+ * posted in the same second as the version labeled latest is not called earlier, and its `row` has same_second. */
 export async function insideShared(db: Database | undefined, asked: InsideAsked & {forms: string[]; columns: string; archivedSince?: string; earlier?: boolean}): Promise<({state: "ok"} & InsideShared) | Unavailable> {
   const {forms, columns, archivedSince, earlier} = asked;
-  const number = `o.solicitation_number COLLATE NOCASE IN (${forms.map(() => "?").join(", ")})`;
+  const numberOf = (o: string) => `${o}.solicitation_number COLLATE NOCASE IN (${forms.map(() => "?").join(", ")})`;
+  const number = numberOf("o");
   // The + keeps SQLite to the index on the number. The archive's has is_latest and posted_at too.
-  const current = `${number}${earlier ? "" : " AND +o.is_latest = 1"}`;
-  const old = `${number} AND o.is_latest ${earlier ? "IN (0, 1)" : "= 1"}`;
+  const latestOf = (table: string, o: string) => `${table === "opportunities" ? "+" : ""}${o}.is_latest`;
+  // Compared are only notices posted when some earlier version was: a few of the thousands some numbers have.
+  const tables = ["opportunities", ...(archivedSince ? ["archived_opportunities"] : [])];
+  const labeled = {sql: `WITH earlier_times(at) AS MATERIALIZED (${tables.map(table => `SELECT e.posted_at FROM ${table} e WHERE ${numberOf("e")} AND ${latestOf(table, "e")} = 0`).join(" UNION ALL ")}), `
+    + `labeled(same) AS MATERIALIZED (${tables.map(table => `SELECT ${sameSecondKey("t")} FROM ${table} t WHERE ${numberOf("t")} AND ${latestOf(table, "t")} = 1 AND t.posted_at IN (SELECT at FROM earlier_times)`).join(" UNION ALL ")})`,
+    params: [...tables, ...tables].flatMap(() => forms)};
+  const tied = `(+o.is_latest = 0 AND coalesce(${sameSecondKey("o")} IN (SELECT same FROM labeled), 0))`;
+  const current = `${number}${earlier ? "" : ` AND (+o.is_latest = 1 OR ${tied})`}`;
+  const old = `${number} AND o.is_latest IN (0, 1)${earlier ? "" : ` AND (o.is_latest = 1 OR ${tied})`}`;
+  // On the day a notice is archived both tables can have it.
+  const notActive = "NOT EXISTS (SELECT 1 FROM opportunities a WHERE a.notice_id = o.notice_id)";
   const lists = [
-    {from: `opportunities o WHERE ${current}`, params: forms, columns: `${columns}, NULL AS archived_on, 0 AS archived`},
-    // On the day a notice is archived both tables can have it.
-    ...(archivedSince ? [{from: `archived_opportunities o WHERE ${old} AND o.posted_at >= ? AND NOT EXISTS (SELECT 1 FROM opportunities a WHERE a.notice_id = o.notice_id)`,
-      params: [...forms, archivedSince], columns: `${columns}, o.archived_on, 1 AS archived`}] : []),
+    {from: `opportunities o WHERE ${current}`, params: forms, columns: `${columns}, ${tied} AS same_second, NULL AS archived_on, 0 AS archived`},
+    ...(archivedSince ? [{from: `archived_opportunities o WHERE ${old} AND o.posted_at >= ? AND ${notActive}`,
+      params: [...forms, archivedSince], columns: `${columns}, ${tied} AS same_second, o.archived_on, 1 AS archived`}] : []),
   ];
-  const scope = {sql: lists.map(({from}) => `SELECT o.notice_id FROM ${from}`).join(" UNION ALL "), params: lists.flatMap(({params}) => params)};
-  const sharing = [`(SELECT count(*) FROM opportunities o WHERE ${current})`, ...(archivedSince ? [`(SELECT count(*) FROM archived_opportunities o WHERE ${old})`,
-    `-(SELECT count(*) FROM opportunities o WHERE ${current} AND EXISTS (SELECT 1 FROM archived_opportunities a WHERE a.notice_id = o.notice_id${earlier ? "" : " AND +a.is_latest = 1"}))`] : [])];
-  const hasText = "EXISTS (SELECT 1 FROM notice_files f WHERE f.notice_id = o.notice_id AND f.text_id IS NOT NULL)";
-  const left = earlier ? [] : [`(SELECT count(*) FROM opportunities o WHERE ${number} AND +o.is_latest = 0 AND ${hasText})`,
-    ...(archivedSince ? [`(SELECT count(*) FROM archived_opportunities o WHERE ${number} AND o.is_latest = 0 AND o.posted_at >= ? AND ${hasText} AND NOT EXISTS (SELECT 1 FROM opportunities a WHERE a.notice_id = o.notice_id))`] : [])];
+  const listed = {sql: lists.map(({from}) => `SELECT o.notice_id FROM ${from}`).join(" UNION ALL "), params: lists.flatMap(({params}) => params)};
+  const scope = {sql: `${labeled.sql} ${listed.sql}`, params: [...labeled.params, ...listed.params]};
+  const sharing = [`(SELECT count(*) FROM opportunities o WHERE ${current})`, ...(archivedSince ? [`(SELECT count(*) FROM archived_opportunities o WHERE ${old} AND ${notActive})`] : [])];
+  // A version whose every text is in what is searched has nothing to add.
+  const left = (table: string) => `${table} o WHERE ${number} AND ${latestOf(table, "o")} = 0 AND NOT ${tied} AND EXISTS (SELECT 1 FROM notice_files f WHERE f.notice_id = o.notice_id AND f.text_id IS NOT NULL AND f.text_id NOT IN (SELECT text_id FROM searched))`;
+  const earlierWithText = earlier ? [] : [`(SELECT count(*) FROM ${left("opportunities")})`,
+    ...(archivedSince ? [`(SELECT count(*) FROM ${left("archived_opportunities")} AND o.posted_at >= ? AND ${notActive})`] : [])];
   return attempt(db, async db => {
-    const about = db.prepare(`SELECT *, ${sharing.join(" + ")} AS sharing, ${left.join(" + ") || 0} AS earlier_with_text FROM (${lists.map(({from, columns}) =>
-      `SELECT ${columns}, EXISTS (SELECT 1 FROM notices x WHERE x.notice_id = o.notice_id) AS held, row_number() OVER (ORDER BY o.posted_at DESC, o.notice_id) AS place FROM ${from}`).join(" UNION ALL ")}) WHERE held OR place = 1`)
-      .bind(...sharing.flatMap(() => forms), ...(earlier ? [] : scope.params), ...scope.params);
+    const about = db.prepare(`${labeled.sql}, searched(text_id) AS MATERIALIZED (SELECT text_id FROM notice_files WHERE text_id IS NOT NULL AND notice_id IN (${listed.sql})) `
+      + `SELECT *, ${sharing.join(" + ")} AS sharing, ${earlierWithText.join(" + ") || 0} AS earlier_with_text FROM (${lists.map(({from, columns}) =>
+        `SELECT ${columns}, EXISTS (SELECT 1 FROM notices x WHERE x.notice_id = o.notice_id) AS held, row_number() OVER (ORDER BY o.posted_at DESC, o.notice_id) AS place FROM ${from}`).join(" UNION ALL ")}) WHERE held OR place = 1`)
+      .bind(...scope.params, ...sharing.flatMap(() => forms), ...(earlier ? [] : listed.params), ...listed.params);
     let rows: Row[] = [];
     const looked = await lookInside(db, asked, scope, ([all]) => {
       rows = [...all.results].sort((a, b) => String(b.posted_at ?? "").localeCompare(String(a.posted_at ?? "")) || a.notice_id.localeCompare(b.notice_id));
