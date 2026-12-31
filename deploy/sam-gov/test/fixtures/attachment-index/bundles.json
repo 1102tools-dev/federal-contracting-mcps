@@ -201,5 +201,16 @@
     "text": "Lagoon office. The offeror certifies that no covered drone made by a listed foreign entity will be used under this contract."
    }
   ]
+ },
+ "99999999999999999999999999999999": {
+  "files": [
+   {
+    "filename": "scanned.pdf",
+    "status": "ok_ocr",
+    "pdf_pages": 3,
+    "scanned_pages": 3,
+    "text": "--- Page 1 ---\n[This page was read from an image. Check figures against the original file.]\nSolicitation 36C24E-26-AP-0462 for boiler repair.\n\n--- Page 2 ---\n[This page was read from an image. Check figures against the original file.]\nThe boiler \ud83d\ude00 is inspected by the plant engineer.\n\n--- Page 3 ---\n[This page was read from an image. Check figures against the original file.]\nDelivery is due in ten days."
+   }
+  ]
  }
 }

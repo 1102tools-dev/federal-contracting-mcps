@@ -1,9 +1,11 @@
 """sam_attachments_index.py builds the search index over attachment text and keeps it in step; the query server answers from it."""
 import asyncio
+import fcntl
 import gzip
 import importlib.util
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -219,6 +221,154 @@ def test_the_job_updates_it_and_reports_it(served, tmp_path, monkeypatch, capsys
     assert not served.live.exists()
     served.path.write_bytes(b"not a database")
     assert "error" in job.search_index_status()  # never ends a run
+
+
+OCR_NOTE = "[This page was read from an image. Check figures against the original file.]"
+SCANNED = "\n\n".join(f"--- Page {page} ---\n{OCR_NOTE}\n{words}" for page, words in enumerate(
+    ("Solicitation 36C24E-26-AP-0462 \U0001f600 for boiler repair.", "The boiler is inspected.", "Delivery is in ten days."), 1))
+
+
+def test_what_the_reader_says_is_not_in_the_index(served):
+    served.put(A, ("scan.pdf", SCANNED))
+    served.update()
+    for words in ('"check figures against the original file"', "image", "figures", '"read from an image"', "file"):
+        assert served.find(words) == [], words
+    assert served.find("boiler") == [(A, 0)] and served.find("boiler NOT image") == [(A, 0)]
+    # The rest keeps its page and its place in the text get_opportunity shows.
+    utf16 = SCANNED.encode("utf-16-le")
+    found = list(index.passages_of(index.served_text(SCANNED)))
+    assert [(page, words.split()[0]) for page, _at, _own, words in found] == [(1, "Solicitation"), (2, "The"), (3, "Delivery")]
+    for _page, at, own, words in found:
+        assert utf16[2 * at:2 * (at + own)].decode("utf-16-le") == words
+    served.check()
+
+
+def constants(path):
+    """The notes named in a reader's source, joined as Python joins them."""
+    source = path.read_text()
+    names = ("STRUCK_PAGE|STRUCK_FILE|OCR_PAGE|EQUATION|HIDDEN_SHEET|CHECKBOXES|OLD_WORD|UNREADABLE_PAGE|BLANKS_LEFT_OUT|XFA_PAGE_TEXT|PLACEHOLDER_PAGE_TEXT"
+             "|UNREADABLE_PAGE_TEXT|IMAGE_PAGE_TEXT")
+    return {match[1]: eval(match[2]) for match in re.finditer(rf'(?m)^({names}) = (\(?"[^\n]*(?:\n +"[^\n]*)*)$', source)}  # noqa: S307
+
+
+def test_every_note_a_reader_writes_is_left_out_and_no_offset_moves():
+    notes = constants(ROOT / "deploy/origin/attachment_reader.py")
+    assert len(notes) == 11
+    # A new note in the reader has to be added to the index's list too.
+    written = set(re.findall(r'(?m)^([A-Z_]+) = \(?"\[[A-Z]', (ROOT / "deploy/origin/attachment_reader.py").read_text()))
+    assert written == set(notes)
+    said = [*notes.values(), *constants(ROOT / "deploy/origin/sam-attachments/sync.py").values(),
+            "[This file is too long to be read whole. Left out: rows after 1,000 on sheet Rates [old] \U0001f600. Open the original on SAM.gov.]",
+            "... [truncated >1,000 rows]", "... [truncated: 4 additional sheets omitted \u2014 open original on SAM.gov]",
+            "=== Slide 4 ===", "=== Notes 4 ===", "=== Filled-in values ===", "=== Text boxes, content controls and nested tables ==="]
+    for note in said:
+        text = f"before\n{note}\nafter \U0001f600 end"
+        (_page, at, own, words), = index.passages_of(text)
+        assert words.split() == ["before", "after", "\U0001f600", "end"], note
+        assert (at, own, index.units(words)) == (0, index.units(text), index.units(text)), note
+        # At the end nothing is left of it, and a passage of nothing else is none.
+        assert [words for *_, words in index.passages_of(f"before\n{note}")] == ["before"], note
+        assert not list(index.passages_of(f"--- Page 1 ---\n{note}\n\n--- Page 2 ---\n{note}")), note
+    after = ["--- [OCR did not finish on page 3 \u2014 open original on SAM.gov] ---", "--- [OCR time budget reached: OCR finished 1 of 4 scanned pages \u2014 open original on SAM.gov] ---",
+             "--- [OCR capped at 200 of 300 scanned pages \u2014 open original on SAM.gov] ---",
+             "--- [OCR text on pages 1, 2 looks like drawing or image noise (few real words); it is unreliable \u2014 open original on SAM.gov] ---",
+             "--- [Unreadable text (a font with no character map) on page 2 was not recovered \u2014 open original on SAM.gov] ---"]
+    text = "--- Page 1 ---\none\n\n=== Form content (dynamic XFA form; layout not kept) ===\nName: Ada\n\n" + "\n\n".join(after)
+    assert [(page, words.strip()) for page, _at, _own, words in index.passages_of(text)] == [(1, "one"), (None, "Name: Ada")]
+    assert not list(index.passages_of("\n\n".join(after)))  # a file none of whose pages gave text
+    # A sheet's name is the file's; the numbers of footnotes are the reader's, their words are not.
+    text = "=== Sheet: Option rates ===\n[This sheet is hidden in the file.]\nshall comply[footnote 1] with\n[Footnote 1: See 52.212-4.]"
+    (_page, at, own, words), = index.passages_of(text)
+    assert words.split() == ["Option", "rates", "shall", "comply", "with", "See", "52.212-4.]"]
+    assert at == 11 and words == index.without_notes(text)[11:]
+    # Wording of a file that only resembles a note stays.
+    for text in ("This page was read from an image.", "[This page is blank]", "[Note 1: see below]", "--- [Notes] ---\nEnd.", "Slide 4", "[ ] file"):
+        assert index.without_notes(text) == text
+
+
+def before_the_fix(served, monkeypatch):
+    """An index as it was made while the notes were still indexed."""
+    with monkeypatch.context() as then:
+        never = re.compile(r"(?!)")
+        for notes in ("_READER_NOTES", "_SHEET", "_NOTES_AFTER"):
+            then.setattr(index, notes, never)
+        served.update()
+    db = index.connect(served.live, write=True)
+    db.execute("DELETE FROM meta WHERE key LIKE 'notes_%'")
+    db.close()
+
+
+def test_texts_indexed_with_the_notes_are_done_again_and_no_others(served, monkeypatch):
+    monkeypatch.setattr(index, "REINDEX_PIECE", 1)
+    monkeypatch.setattr(index, "REINDEX_PAUSE_SECONDS", 0)
+    served.put(A, ("plain.txt", "alpha bravo"), ("scan.pdf", SCANNED))
+    served.put(B, ("scan.pdf", SCANNED), ("rates.xlsx", "=== Sheet: Rates ===\n[This sheet is hidden in the file.]\nLabor | 10"))
+    served.put(C, ("old.pdf", f"--- Page 1 ---\n{OCR_NOTE}\nboiler room"))
+    before_the_fix(served, monkeypatch)
+    assert served.find("figures") == [(A, 1), (B, 0), (C, 0)] and len(index.notes_left(served.live)) == 4
+
+    # An ordinary run does not change them: their text is the same. What it adds is without the notes.
+    served.put(C, ("old.pdf", "boiler room, read again"))
+    served.put(D, ("new.pdf", f"--- Page 1 ---\n{OCR_NOTE}\nboiler house"))
+    served.update()
+    assert served.find("figures") == [(A, 1), (B, 0)] and len(index.notes_left(served.live)) == 3
+
+    held = dict(index.connect(served.live).execute("SELECT id, passages FROM texts"))
+    before = served.live.read_bytes()
+    asked = []
+    line, left = index.reindex_notes(served.path, budget_s=60, stop=lambda: asked.append(1) or len(asked) > 1)
+    assert (left, len(index.notes_left(served.live))) == (2, 2) and "2 left to look at" in line and served.live.read_bytes() != before
+    served.building.write_bytes(b"half a copy")  # one that was killed
+    line, left = index.reindex_notes(served.path, budget_s=60)
+    assert left == 0 and index.reindex_notes(served.path, budget_s=60) == ("no text is left to look at", 0)
+    assert served.find("figures") == served.find("sheet") == [] and served.find("boiler") == [(A, 1), (B, 0), (C, 0), (D, 0)]
+    after = dict(index.connect(served.live).execute("SELECT id, passages FROM texts"))
+    assert len(after) == len(held) and len(held.keys() - after) == 2  # the scan and the sheet, under new numbers
+    served.check()
+    assert not served.building.exists() and served.update().startswith("in step")
+
+    # As a new index would have it.
+    rows = ("SELECT nf.notice_id, nf.file, t.hash, t.chars, t.passages, p.page, p.at, p.own, p.packed FROM notice_files nf JOIN texts t ON t.id = nf.text_id "
+            "JOIN passages p ON p.id >> 16 = t.id ORDER BY 1, 2, p.id")
+    done = index.connect(served.live).execute(rows).fetchall()
+    index.remove(served.path)
+    served.update()
+    assert done == index.connect(served.live).execute(rows).fetchall() and index.notes_left(served.live) == []
+
+
+def test_a_text_that_changed_since_is_left_to_the_next_update(served, monkeypatch):
+    served.put(A, ("scan.pdf", SCANNED))
+    before_the_fix(served, monkeypatch)
+    served.put(A, ("scan.pdf", SCANNED.replace("ten", "nine")))
+    assert "0 indexed again without the reader's notes, 1 left for the next update" in index.reindex_notes(served.path, budget_s=60)[0]
+    served.update()
+    assert served.find("figures") == [] and served.find("nine") == [(A, 0)]
+    served.check()
+
+
+def test_the_command_does_not_run_beside_a_load(served, tmp_path, monkeypatch, capsys):
+    paths = [str(served.path), str(tmp_path / "sync.lock")]
+    pinned = []
+    monkeypatch.setattr(index.os, "sched_setaffinity", lambda pid, cores: pinned.append(list(cores)), raising=False)
+    monkeypatch.setattr(index.os, "nice", lambda _by: 10)
+    monkeypatch.setattr(index.signal, "signal", lambda *_: None)
+    unit = (ROOT / "deploy/origin/sam-attachments-sync.service").read_text()
+    served.put(A, ("scan.pdf", SCANNED))
+    before_the_fix(served, monkeypatch)
+    before = served.live.read_bytes()
+    with pytest.raises(SystemExit):  # without the lock there is no telling whether the job runs
+        index.main(["--reindex-notes", *paths])
+    (tmp_path / "sync.lock").touch()
+    monkeypatch.setattr(index, "_loads_running", lambda: ["sam-history-sync.service"])
+    assert index.main(["--reindex-notes", *paths]) == 3 and "sam-history-sync.service running" in capsys.readouterr().out
+    monkeypatch.setattr(index, "_loads_running", lambda: [])
+    with open(tmp_path / "sync.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assert index.main(["--reindex-notes", *paths]) == 3 and "the attachments job is running" in capsys.readouterr().out
+    assert served.live.read_bytes() == before and index.main(["--check", paths[0]]) == 3
+    assert index.main(["--reindex-notes", *paths]) == 0 and index.main(["--check", paths[0]]) == 0
+    assert "0 texts left to look at" in capsys.readouterr().out and served.find("figures") == []
+    assert f"AllowedCPUs={pinned[0][0]}-{pinned[0][-1]}\n" in unit
 
 
 def test_the_worker_tests_search_an_index_made_by_this_code(served):
