@@ -436,6 +436,64 @@ def test_the_wording_around_a_match():
     assert time.monotonic() - started < 1
 
 
+def test_a_word_with_its_symbols():
+    pytest.importorskip("starlette")
+    srv = load("sam_history_server_symbols_test", ROOT / "deploy/origin/sam-history/server.py")
+    how = lambda words, *gaps, star=False: {"words": [word.split("|") for word in words.split()], "gaps": list(gaps), "star": star}
+
+    def found(text, *hows):
+        """What of the text is found, each function in agreement."""
+        packed, asked = index.pack(text), json.dumps(hows)
+        utf16 = text.encode("utf-16-le")
+        places = json.loads(srv._exact_spans(packed, asked, 10**6))
+        spans = [utf16[2 * a:2 * b].decode("utf-16-le") for a, b in zip(places[::2], places[1::2])]
+        assert bool(spans) == bool(srv._exact_words(packed, asked, "[]")) == bool(srv._exact_words(packed, "[]", asked)) == bool(srv._exact_rank(packed, asked, 20))
+        assert bool(spans) == bool(srv._exact_text(text, asked)) or len(hows) > 1
+        return spans
+
+    cpp, net, half, cap = how("C", "", "++"), how("NET", ".", ""), how("50", "", "%"), how("5 000", "$", " ", "")
+    assert found("C/C++, c++17 and (C++)", cpp) == ["C++", "c++", "C++"]
+    assert found("\U0001f600 C++ \u2022 caf\u00e9", cpp) == ["C++"]
+    for other in ("C, c. (c)(1) C+ C+++ ABC++ C ++ C#", "", "++"):
+        assert found(other, cpp) == [], other
+    assert found("a .NET app, Mono/.net 8", net) == [".NET", ".net"]
+    for other in ("Cargo Net", "example.net", "ASP.NET", "...net", ".network"):
+        assert found(other, net) == [], other
+    assert found("50%, (50%) 35-50%", half) == ["50%"] * 3
+    for other in ("Page 25 of 50", "52.222-50", "0.50%", "150%", "50 %", "50 percent"):
+        assert found(other, half) == [], other
+    assert found("$5,000 or $5,000.00", cap) == ["$5,000"] * 2 and found("5,000 $5,000,000 $15,000", cap) == []
+    assert found("R&D, R & D, r&d", how("R D", "", "&", "")) == ["R&D", "R & D", "r&d"] and found("R D R. D. R&DX", how("R D", "", "&", "")) == []
+    # Between the words of a phrase anything but letters and digits, and any of the spellings of the last.
+    assert found("C++ developer; C++-developers; C developer", how("C developer|developers", "", "++ ", "")) == ["C++ developer", "C++-developers"]
+    assert found("#contracts #contract", how("contract", "#", "", star=True)) == ["#contracts", "#contract"]
+    # Without case or accents, as in the index.
+    assert found("CAF\u00c9+ cafe+ caf\u00e9", how("caf\u00e9", "", "+")) == ["CAF\u00c9+", "cafe+"]
+    assert found("\u0130 cafe+", how("cafe", "", "+")) == ["cafe+"]
+
+    both = json.dumps([cpp, half])
+    pack = index.pack
+    assert [srv._exact_words(pack(text), both, json.dumps([net])) for text in ("C++", "50%", "C++ 50% .NET", ".NET", "c")] == [2, 4, 7, 1, 0]
+    assert json.loads(srv._exact_spans(pack("C++ and C++"), json.dumps([cpp]), 8)) == [0, 3]  # the second is the next passage's
+    near, far, once = (json.loads(srv._exact_rank(pack(text), both, 20)) for text in ("C++ word 50%", f"C++ {'word ' * 21}50%", "C++"))
+    assert near[1] == 1 and far[1] == 0 and once[1] == 0 and near[0] > once[0] > 0
+    assert json.loads(srv._exact_rank(pack("C++ C++ word"), json.dumps([cpp]), 20))[0] > json.loads(srv._exact_rank(pack("C++ c c c c"), json.dumps([cpp]), 20))[0]
+
+    snippet = lambda text, hows, most=6: srv._exact_snippet(pack(text), hows, "<", ">", "~", most)
+    assert snippet("a c b c C++ d e", json.dumps([cpp]), 20) == "a c b c <C++> d e"
+    assert snippet("one two three four five C++ six seven eight nine", json.dumps([cpp]), 5) == "~four five <C++> six seven~"
+    assert snippet(f"C++ {'x ' * 50}50% y C++ z", both) == "~x x <50%> y <C++> z"  # where both are
+    assert snippet(f"{'x ' * 50}.NET", json.dumps([net]), 1) == "~<.NET>" and snippet(f"C++ {'x ' * 50}", json.dumps([cpp]), 1) == "<C++>~"
+    assert snippet("none", both) == ""
+
+    # Lines of thousands of signs, as forms have, are read quickly.
+    began = time.monotonic()
+    for long in ("+ " * 4000, "_" * 8000, "50" * 4000, "5 " * 4000, "C " * 4000, "C++ " * 2000, "%" * 8000):
+        for asked in (both, json.dumps([how("C developer", "", "++ ", "")]), json.dumps([cap]), json.dumps([how("5 5 5", "", " ", " ", "%")])):
+            srv._exact_words(pack(long), asked, asked), srv._exact_rank(pack(long), asked, 20), srv._exact_snippet(pack(long), asked, "<", ">", "", 64)
+    assert time.monotonic() - began < 3
+
+
 def test_the_query_server_answers_from_it(served, tmp_path, monkeypatch):
     pytest.importorskip("starlette")
     srv = load("sam_history_server_index_test", ROOT / "deploy/origin/sam-history/server.py")

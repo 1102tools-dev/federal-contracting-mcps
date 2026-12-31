@@ -181,7 +181,7 @@ export const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        keywords: {type: "string", maxLength: 300, description: "Words that must all appear in one attachment, anywhere in it; with notice_id or solicitation_number, each word or phrase is looked for separately. Put phrases in double quotes, e.g. \"period of performance\". A word finds only itself, and with notice_id or solicitation_number its plural or singular too; for all its endings end it with *, e.g. subcontract*. Put a minus or NOT before a word or quoted phrase to leave out attachments that have it, e.g. travel -lodging; with notice_id or solicitation_number, it leaves out passages."},
+        keywords: {type: "string", maxLength: 300, description: "Words that must all appear in one attachment, anywhere in it; with notice_id or solicitation_number, each word or phrase is looked for separately. Put phrases in double quotes, e.g. \"period of performance\". A word finds only itself, and with notice_id or solicitation_number its plural or singular too; for all its endings end it with *, e.g. subcontract*. The symbols +, #, %, $, & and @, and a dot in front of a word, must be in the text as typed, e.g. C++, 50% or .NET (not ASP.NET). Put a minus or NOT before a word or quoted phrase to leave out attachments that have it, e.g. travel -lodging; with notice_id or solicitation_number, it leaves out passages."},
         notice_id: {type: "string", pattern: "^[0-9a-fA-F]{32}$", description: "Search only this notice's attachments: its 32-character SAM.gov notice ID, from search_opportunities or an earlier answer."},
         solicitation_number: {type: "string", maxLength: 100, description: "Search only the attachments of notices with this solicitation number, matched with or without its dashes. Used when notice_id is not given."},
         max_passages: {type: "integer", minimum: 1, maximum: 100, default: DEFAULT_PASSAGES, description: `Most passages to return from each attachment. Works only with notice_id or solicitation_number. Default ${DEFAULT_PASSAGES}.`},
@@ -3200,6 +3200,7 @@ async function searchAcross(db: Database, args: Args, terms: Terms, keywordNotes
   const miss = total ? undefined : await agencyMissNote(db, [str(args, "agency", 200) ?? ""]);
   const switches = [...(archived || bool(args, "include_past_deadlines") ? [] : ["include_past_deadlines"]), ...(archived || !shards.length ? [] : ["include_archived"]), ...(bool(args, "include_earlier_versions") ? [] : ["include_earlier_versions"])];
   const windowStart = new Date(now.getTime() - 90 * 86_400_000).toISOString().slice(0, 10);
+  const signed = terms.words.filter(({symbols}) => symbols).map(({word}) => word);
   return {
     total_matches: total, returned: results.length, offset, next_offset: next, order: found.order, apart_left_out: apart, attachments_updated_at: found.index_updated_at, data_as_of: asOf, ...freshness, results,
     notes: [
@@ -3207,6 +3208,7 @@ async function searchAcross(db: Database, args: Args, terms: Terms, keywordNotes
       ...(next !== null ? [`Showing ${offset + 1} through ${end} of ${total}; call again with offset=${end} for more.`] : []),
       ...(!found.notices.length && total ? [`offset ${offset} is past the last of ${total} matches.`] : []),
       ...(found.order === "newest" ? ["The words are on too many attachment pages to rank, so notices are listed newest first. For the best match first, add a filter or search for a longer phrase."] : []),
+      ...(found.checked < found.could_have ? [`Only ${found.checked.toLocaleString("en-US")} of the ${found.could_have.toLocaleString("en-US")} attachment pages that could have ${quotedList(signed.length ? signed : terms.without!.words, " or ")} were read for it, those of the newest notices, so some notices ${signed.length ? "may be missing" : "listed may have it"}. Add a filter or another word to have more of them read.`] : []),
       ...keywordNotes, ...q.notes,
       ...(bool(args, "include_archived") && !archived ? ["Archived notice history is not configured on this instance; showing active notices only."] : []),
       ...([date(args, "posted_from"), date(args, "posted_to")].some(day => day && day < windowStart) ? [`Attachments are read for notices in a rolling 90-day window, so notices posted before ${windowStart} are not in these results.`] : []),
@@ -3319,8 +3321,9 @@ export async function searchAttachments(db: Database, args: Args, now = new Date
   // Plurals help inside one notice. Across notices they rank worse, and acrossNotices does not take them.
   const terms = attachmentTerms(keywords, {plurals: one !== undefined});
   const keywordNotes = [
-    ...[...keywords.matchAll(/(?<!\S)([-\u2212\u2013\u2014]+(\p{N}[^\s"]*))/gu)].map(([, typed, word]) => `${JSON.stringify(typed)} was read as ${JSON.stringify(word)}, a number to look for; write NOT ${word} to leave it out.`),
+    ...[...keywords.matchAll(/(?<!\S)([-\u2212\u2013\u2014]+([.+#$&@]*\p{N}[^\s"]*))/gu)].map(([, typed, word]) => `${JSON.stringify(typed)} was read as ${JSON.stringify(word)}, a number to look for; write NOT ${word} to leave it out.`),
     ...[...keywords.matchAll(/(?<![\p{L}\p{N}\p{M}])([\p{L}\p{N}\p{M}]{1,2})\*/gu)].map(([, word]) => `* was ignored after ${JSON.stringify(word)}: it needs at least three letters or digits before it.`),
+    ...terms.ignored.map(({symbols, typed}) => `${[...symbols].join(" ")} was ignored in ${JSON.stringify(typed)}: the only symbols matched are +, #, %, $, & and @, and a dot in front of a word.`),
   ];
   const small = terms.words.filter(({word, quoted}) => !quoted && SAYS_LITTLE.test(word));
   if (small.length && small.length < terms.words.length) {

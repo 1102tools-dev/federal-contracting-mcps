@@ -9,11 +9,13 @@ server was off) answers 503, and the Worker then asks Cloudflare.
 from __future__ import annotations
 
 import asyncio
+import bisect
 import collections
 import concurrent.futures
 import contextlib
 import ctypes
 import errno
+import functools
 import hashlib
 import json
 import mmap
@@ -23,8 +25,9 @@ import sqlite3
 import sys
 import threading
 import time
+import unicodedata
 import zlib
-from typing import Any
+from typing import Any, Iterator
 
 from starlette.applications import Starlette
 from starlette.requests import Request
@@ -292,6 +295,184 @@ def _wording(marked: str) -> str:
     return ("x" if aside else " ") + keys
 
 
+# ---------- symbols ----------
+
+# The index has words only: to it C++, C# and (c) are all "c". A search for a word with a symbol finds the passages with the bare
+# word there, and these functions read which of them have it as typed. Each takes a list of terms (`how` in
+# deploy/sam-gov/src/attachment-search.ts): their words, each with its other spellings, and what is between, before and after them,
+# where a space stands for anything that is no letter or digit.
+_WORD_CHAR, _OTHER_CHAR = r"[^\W_]", r"[\W_]"
+_ACCENTED = re.compile("[\u00aa\u00ba\u00c0-\u02af\u0386-\u04ff\u1e00-\u1fff]")
+_ACCENTED_BYTES = [b"\xc2\xaa", b"\xc2\xba", *(bytes([lead]) for lead in (*range(0xC3, 0xCB), *range(0xCE, 0xD4), 0xE1))]  # how they begin in UTF-8
+
+
+class _Folded(dict):
+    """A character without case or accent, always one character, so that places stay the same."""
+
+    def __missing__(self, code: int) -> int:
+        plain = unicodedata.normalize("NFD", chr(code))[0].lower()
+        self[code] = ord(plain) if len(plain) == 1 else code
+        return self[code]
+
+
+_FOLDED = _Folded()
+
+
+def _fold(text: str) -> str:
+    if text.isascii():
+        return text.lower()
+    if not _ACCENTED.search(text) and len(lower := text.lower()) == len(text):
+        return lower
+    return text.translate(_FOLDED)
+
+
+def _between(gap: str) -> str:
+    out = ""
+    for run in re.finditer(r"(.)\1*", gap):
+        mark, many = run[1], len(run[0])
+        if mark == " ":
+            out += f"{_OTHER_CHAR}*"
+        elif mark == "&":
+            out += rf"\s*&{{{many}}}\s*"
+        elif mark == ".":  # .NET, and not example.net or ASP.NET
+            out += r"(?<![^\W_])(?<!\.)\."
+        else:  # C+ is not in C++
+            one = re.escape(mark)
+            out += f"(?<!{one}){one}{{{many}}}(?!{one})"
+    return out
+
+
+class _Term:
+    def __init__(self, how: dict[str, Any]) -> None:
+        words, gaps = [[_fold(word) for word in forms] for forms in how["words"]], how["gaps"]
+        first, last = gaps[0], gaps[-1]
+        symbols = any(gap.strip() for gap in gaps)
+        # With a symbol, a number is a whole one: 50% is not in 0.50%, nor $5,000 in $5,000,000.
+        find = _between(first) if first else f"(?<!{_WORD_CHAR})" + (r"(?<!\d[.,])" if symbols and words[0][0][0].isdigit() else "")
+        for place, forms in enumerate(words):
+            find += f"(?:{'|'.join(re.escape(form) for form in sorted(forms, key=len, reverse=True))})"
+            if place + 1 < len(words):
+                find += _between(gaps[place + 1]) if gaps[place + 1].strip() else f"{_OTHER_CHAR}+"
+        if last:
+            find += _between(last)
+        else:
+            find += f"{_WORD_CHAR}*" if how.get("star") else f"(?!{_WORD_CHAR})" + (r"(?!,\d{3})" if symbols and words[-1][0][-1].isdigit() else "")
+        self.find = re.compile(find)
+        # What a text with the term has for certain, to pass over most texts at little cost: its longest run of symbols, and a word
+        # with the symbols that touch it.
+        self.mark = max((run[0] for gap in gaps for run in re.finditer(r"([^ ])\1*", gap)), key=len, default="").encode()
+        touching = lambda gap: "" if "&" in gap else gap
+        whole = [touching(gaps[i].rpartition(" ")[2]) + forms[0] + touching(gaps[i + 1].partition(" ")[0]) for i, forms in enumerate(words) if len(forms) == 1]
+        self.piece = max(whole, key=lambda piece: (any(not char.isalnum() for char in piece), len(piece)), default="")
+
+    def may_be_in(self, raw: bytes) -> bool:
+        """Cheaply, before the text is read as text; now and then yes where find then finds nothing."""
+        return self.mark in raw and (self.piece.encode() in raw.lower() or (not raw.isascii() and any(lead in raw for lead in _ACCENTED_BYTES)))
+
+    def spans(self, folded: str) -> list[tuple[int, int]]:
+        return [found.span() for found in self.find.finditer(folded)] if self.piece in folded else []
+
+
+@functools.lru_cache(maxsize=256)
+def _terms(hows: str) -> list[_Term]:
+    return [_Term(how) for how in json.loads(hows)]
+
+
+def _exact_words(packed: bytes, wanted: str, unwanted: str) -> int:
+    """Which terms a passage has: 1 for any of the unwanted, 2 for the first wanted, 4 for the second..., added up."""
+    raw, folded, has = zlib.decompress(packed), None, 0
+    for bit, term in [*((1, term) for term in _terms(unwanted)), *((2 << place, term) for place, term in enumerate(_terms(wanted)))]:
+        if term.may_be_in(raw):
+            folded = _fold(raw.decode("utf-8")) if folded is None else folded
+            if term.piece in folded and term.find.search(folded):
+                has |= bit
+    return has
+
+
+def _exact_text(text: str | None, how: str | None) -> int:
+    """Whether a title or description has a term (how: a list of one; null: the index was enough)."""
+    return 1 if how is None or (text and _terms(how)[0].spans(_fold(text))) else 0
+
+
+def _exact_spans(packed: bytes, hows: str, own: int) -> str:
+    """As _match_spans, for any of the terms."""
+    text = _unpack(packed)
+    folded = _fold(text)
+    at = (lambda place: place) if text.isascii() else (lambda place: len(text[:place].encode("utf-16-le")) // 2)
+    spans = [(at(start), at(end)) for start, end in sorted({span for term in _terms(hows) for span in term.spans(folded)})]
+    return json.dumps([place for span in spans if span[0] < own for place in span], separators=(",", ":"))
+
+
+def _places(text: str, hows: str) -> list[tuple[int, int, int]]:
+    """(start, end, which term) of every match, in order."""
+    folded = _fold(text)
+    return sorted((start, end, which) for which, term in enumerate(_terms(hows)) for start, end in term.spans(folded))
+
+
+# bm25's own constants, and the usual length of a passage.
+_K1, _B, _USUAL_CHARS = 1.2, 0.75, 3000
+
+
+def _exact_rank(packed: bytes, hows: str, near: int) -> str | None:
+    """[score, near] of a passage, or null when it has none of the terms. The score is bm25's without the weight of rare words, and
+    near is 1 when it has every term with at most `near` other words between them."""
+    text, terms = _unpack(packed), _terms(hows)
+    places = _places(text, hows)
+    if not places:
+        return None
+    times = collections.Counter(which for _, _, which in places)
+    score = sum(n * (_K1 + 1) / (n + _K1 * (1 - _B + _B * len(text) / _USUAL_CHARS)) for n in times.values())
+    return json.dumps([round(score, 6), int(len(times) == len(terms) and any(_together(text, places, len(terms), near)))])
+
+
+def _together(text: str, places: list[tuple[int, int, int]], terms: int, near: int) -> Iterator[bool]:
+    last: dict[int, tuple[int, int]] = {}
+    for start, end, which in places:
+        last[which] = (start, end)
+        if len(last) == terms:
+            first = min(last.values())
+            between = text[first[1]:start]
+            yield len(between) < 2000 and len(re.findall(f"{_WORD_CHAR}+", between)) <= near
+
+
+def _exact_snippet(packed: bytes, hows: str, opened: str, closed: str, cut: str, most: int) -> str:
+    """As FTS5's snippet(), around the first place with the most of the terms."""
+    text = _unpack(packed)
+    places = _places(text, hows)
+    words = [found.span() for found in re.finditer(f"{_WORD_CHAR}+", text)]
+    if not places or not words:
+        return ""
+    starts, ends = [start for start, _ in words], [end for _, end in words]
+    spans = [(bisect.bisect_right(ends, start), max(bisect.bisect_left(starts, end) - 1, 0)) for start, end, _ in places]
+    best = (0, 0, 0)  # how many terms, and the first and last match
+    held: collections.Counter[int] = collections.Counter()
+    begin = 0
+    for i, (_, _, which) in enumerate(places):
+        held[which] += 1
+        while begin < i and spans[i][1] - spans[begin][0] >= most:
+            held[places[begin][2]] -= 1
+            begin += 1
+        while begin < i and held[places[begin][2]] > 1:
+            held[places[begin][2]] -= 1
+            begin += 1
+        many = sum(1 for n in held.values() if n)
+        if many > best[0]:
+            best = (many, begin, i)
+    _, begin, end = best
+    spare = max(0, most - (spans[end][1] - spans[begin][0] + 1))
+    left = max(0, min(spans[begin][0] - spare // 2, len(words) - most))
+    right = min(len(words) - 1, max(left + most - 1, spans[end][1]))
+    start = 0 if left == 0 else min(starts[left], places[begin][0])
+    stop = len(text) if right == len(words) - 1 else max(ends[right], places[end][1])
+    out, at = [cut if start else ""], start
+    for from_, to, _ in places:
+        if from_ >= at and to <= stop:
+            out += (text[at:from_], opened, text[from_:to], closed)
+            at = to
+    return "".join([*out, text[at:stop], cut if stop < len(text) else ""])
+
+
+
 def _index_connection() -> sqlite3.Connection:
     """A connection to the attachment index with the notices (and the archive) attached. A new one for each request: the
     job puts a whole new file in place, and one kept open would hold on to the old one."""
@@ -311,6 +492,9 @@ def _index_connection() -> sqlite3.Connection:
         conn.create_function("unpack", 1, _unpack, deterministic=True)
         conn.create_function("match_spans", 2, _match_spans, deterministic=True)
         conn.create_function("wording", 1, _wording, deterministic=True)
+        for name, takes, function in (("exact_words", 3, _exact_words), ("exact_text", 2, _exact_text), ("exact_spans", 3, _exact_spans),
+                                      ("exact_rank", 3, _exact_rank), ("exact_snippet", 6, _exact_snippet)):
+            conn.create_function(name, takes, function, deterministic=True)
         conn.set_authorizer(_authorizer(INDEX_ALLOWED_TABLES))
     except BaseException:
         conn.close()

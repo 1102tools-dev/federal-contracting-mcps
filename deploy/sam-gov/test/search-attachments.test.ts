@@ -10,7 +10,7 @@ import {boxHealth} from "../src/box-first.ts";
 import {handleMessage} from "../src/index.ts";
 import {HistoryOriginError} from "../src/remote-sqlite.ts";
 import {HANDLERS, searchAttachments} from "../src/tools.ts";
-import {A, B, bundles, C, D, E, N1, N2, N3, N4, N5, N6, N7, N8, origin, SCANNED, shownText} from "./attachment-index.ts";
+import {A, B, bundles, C, D, E, N1, N2, N3, N4, N5, N6, N7, N8, origin, PLAIN, SCANNED, shownText, SIGNS} from "./attachment-index.ts";
 
 const NOW = new Date("2026-12-30T12:00:00Z");
 const [BARE, OLD] = ["ab".repeat(16), "cd".repeat(16)];
@@ -31,6 +31,8 @@ function notices() {
   add(C, "SOL-C", "2026-12-01", 0);
   add(E, "SOL-E", "2026-12-10");
   add(SCANNED, "36C24E-26-AP-0462", "2026-12-05");
+  add(SIGNS, "SOL-SIGNS", "2026-11-10");
+  add(PLAIN, "SOL-PLAIN", "2026-11-11");
   add(BARE, "SOL-BARE", "2026-12-29");
   add(OLD, "SOL-OLD", "2026-05-01");
   for (const [i, id] of [N1, N2, N3, N4, N5, N6, N7, N8].entries()) add(id, `SOL-${i + 1}`, `2026-12-${20 - i}`);
@@ -317,7 +319,7 @@ test("the tool answers through the server, and get_data_status says what it cove
   const empty = {prepare: () => ({bind: () => ({all: async () => ({results: []})})})} as any;
   const covers = async (index: any) => ((await HANDLERS.get_data_status(db, {}, empty, undefined, undefined, undefined, bucket(), undefined, index)) as any).attachments.search;
   const {notices_with_text, files_with_text, available} = await covers(origin());
-  assert.deepEqual([available, notices_with_text, files_with_text], [true, 18, 27]);
+  assert.deepEqual([available, notices_with_text, files_with_text], [true, 21, 30]);
   assert.deepEqual(await covers(down), {available: false, note: ATTACHMENT_SEARCH_UNAVAILABLE});
 });
 
@@ -461,4 +463,26 @@ test("across notices, through the server: an answer is kept for a few minutes at
   assert.deepEqual([await ask({keywords: "insurance"}), await ask({keywords: "insurance"}), await ask({keywords: "insurance", limit: 1})], [["miss", 3], ["hit", 3], ["miss", 3]]);
   t.mock.timers.tick(5 * 60_000);
   assert.deepEqual(await ask({keywords: "insurance"}), ["miss", 3]);
+});
+
+test("symbols: those matched change the answer, and those ignored are said", async () => {
+  const noted = (found: any, start: RegExp) => found.notes.filter((note: string) => start.test(note));
+  const signs = await search({keywords: '"C++" C#'});
+  assert.equal(signs.total_matches, 1);
+  assert.deepEqual(noted(signs, /ignored|Only [\d,]+ of/), []);
+  const said = '\u00a7 was ignored in "\u00a7508": the only symbols matched are +, #, %, $, & and @, and a dot in front of a word.';
+  assert.deepEqual(noted(await search({keywords: "\u00a7508"}), /ignored/), [said]);
+  assert.deepEqual(noted(await search({keywords: "\u00a7508", notice_id: A}), /ignored/), [said]);
+  assert.deepEqual(noted(await search({keywords: "insurance -50%"}), /was read as/), ['"-50%" was read as "50%", a number to look for; write NOT 50% to leave it out.']);
+  assert.deepEqual(noted(await search({keywords: "insurance -$50"}), /was read as/), ['"-$50" was read as "$50", a number to look for; write NOT $50 to leave it out.']);
+  // More pages than are read for a symbol.
+  const index = origin(), prepare = index.prepare;
+  const fewer = (sql: string) => ({bind: (...values: any[]) => {const bound: any = prepare(sql).bind(...values); return {all: async () => {
+    const {results} = await bound.all();
+    return {results: results.map((row: any) => (row.looked_at ? {...row, looked_at: "[392075,200000,1]"} : row))};
+  }};}});
+  const cut = {...index, prepare: fewer} as any;
+  const end = "Add a filter or another word to have more of them read.";
+  assert.deepEqual(noted(await search({keywords: "C++"}, {index: cut}), /^Only [\d,]+ of/), [`Only 200,000 of the 392,075 attachment pages that could have "C++" were read for it, those of the newest notices, so some notices may be missing. ${end}`]);
+  assert.deepEqual(noted(await search({keywords: "lathe -C++"}, {index: cut}), /^Only [\d,]+ of/), [`Only 200,000 of the 392,075 attachment pages that could have "C++" were read for it, those of the newest notices, so some notices listed may have it. ${end}`]);
 });

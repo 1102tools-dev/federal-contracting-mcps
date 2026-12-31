@@ -212,5 +212,32 @@
     "text": "--- Page 1 ---\n[This page was read from an image. Check figures against the original file.]\nSolicitation 36C24E-26-AP-0462 for boiler repair.\n\n--- Page 2 ---\n[This page was read from an image. Check figures against the original file.]\nThe boiler \ud83d\ude00 is inspected by the plant engineer.\n\n--- Page 3 ---\n[This page was read from an image. Check figures against the original file.]\nDelivery is due in ten days."
    }
   ]
+ },
+ "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a": {
+  "files": [
+   {
+    "filename": "languages.txt",
+    "status": "ok",
+    "text": "Clause (c)(1) and c. first. The lathe software is written in Python, C/C++ and c#, with a .NET 8 front end.\n\nThe OASIS+ vehicle may be used. The firm performs at least 50% of the work and pays $5,000.00 a day. R & D is allowed; write to lathe@example.gov."
+   }
+  ]
+ },
+ "1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b": {
+  "files": [
+   {
+    "filename": "plain words.txt",
+    "status": "ok",
+    "text": "See (c)(1) of this clause and c. Intended use. The lathe scripts are in Python. Hook, Cargo Net. See example.net or the ASP.NET page.\n\nOasis Pro 16 floor cleaner. Page 25 of 50. The slope is 0.50% and the cap $5,000,000. Ask R. D. Smith."
+   }
+  ]
+ },
+ "1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c": {
+  "files": [
+   {
+    "filename": "two pages.pdf",
+    "status": "ok",
+    "text": "--- Page 1 ---\nThe lathe follows clause 52.222-50 and part C.\n\n--- Page 2 ---\nOne C++ developer and two C++ developers keep the lathe_control code."
+   }
+  ]
  }
 }
