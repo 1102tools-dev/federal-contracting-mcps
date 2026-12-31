@@ -31,7 +31,7 @@ Name: 1102tools for SAM.gov (Claude slug `sam-gov-by-1102tools`)
 One-liner (≤200): Search SAM.gov contract opportunities, public entity registrations, and exclusions without an API key
 
 Description (≤2,000):
-Search the federal contract opportunity notices published on SAM.gov: solicitations, combined synopses, presolicitations, sources sought, special notices, award notices and justifications. Search keywords across titles and full descriptions, and filter by NAICS or PSC code or prefix, set-aside, notice type, agency, place-of-performance or contracting-office state, solicitation number, and posted or response-deadline dates. Read one notice in full, with its description, deadline, set-aside, contracting office, points of contact, award details for award notices, related notices under the same solicitation, and the public sam.gov link. Count notices by agency, office, NAICS, PSC, set-aside, notice type, state or posted month. Look up public entity registrations by UEI or CAGE, or search by name, NAICS, state, business/SBA certification codes, and active registration status. Check exclusions by UEI, CAGE, or name. Use six read-only tools, with no account or API key.
+Search the federal contract opportunity notices published on SAM.gov: solicitations, combined synopses, presolicitations, sources sought, special notices, award notices and justifications. Search keywords across titles and full descriptions, and filter by NAICS or PSC code or prefix, set-aside, notice type, agency, place-of-performance or contracting-office state, solicitation number, and posted or response-deadline dates. Read one notice in full, with its description, deadline, set-aside, contracting office, points of contact, award details for award notices, related notices under the same solicitation, and the public sam.gov link. Search the text inside files attached to active notices, across notices or within one, and see the file and page of each match where the file has pages. Count notices by agency, office, NAICS, PSC, set-aside, notice type, state or posted month. Look up public entity registrations by UEI or CAGE, or search by name, NAICS, state, business/SBA certification codes, and active registration status. Check exclusions by UEI, CAGE, or name. Use seven read-only tools, with no account or API key.
 
 Answers come from SAM.gov's public files: Contract Opportunities and Exclusions/Public V2 are published daily, Entity Registration/Public V2 monthly. Entity and exclusion answers report the source file name and date. Entities that opted out of public display are not included in the hosted edition; a missing result does not establish that an entity is unregistered. Confirm current registration status on SAM.gov before relying on a result. By default, results show only the latest version of each amended notice and leave out notices whose response deadline has passed. Each result links to the notice on sam.gov.
 
@@ -58,6 +58,7 @@ The server publishes no `instructions`. Every tool is `readOnlyHint: true`, `des
 3. Which agencies posted the most sources sought notices this quarter?
 4. Find active public entity registrations in Virginia under NAICS 541512 and show the source file date.
 5. Check public exclusions for UEI [UEI], and show the source file name and date.
+6. Which open solicitations mention liquidated damages in their attachments?
 
 ## Use cases (form)
 
@@ -66,6 +67,7 @@ The server publishes no `instructions`. Every tool is `readOnlyHint: true`, `des
 3. **Size the market.** Count active notices by agency, set-aside, NAICS, notice type or month to see who is buying what.
 4. **Research public registrations.** Look up UEI or CAGE identifiers and shortlist entities by NAICS, state, business/SBA certification codes, and active registration status. Confirm current registration on SAM.gov before relying on results.
 5. **Check exclusions.** Search dated public exclusion records by UEI, CAGE, or name, then verify material findings on SAM.gov.
+6. **Search attachments.** Find words or phrases inside the files attached to active notices.
 
 Prerequisites: None. No account, sign-in, or API key is needed.
 Capability: Read only.
@@ -85,6 +87,7 @@ Positive:
 
 8. "Find active public entity registrations in Virginia under NAICS 541512." → `search_entities` → matching registrations, source file name/date, public-display limitation, and instruction to confirm current registration on SAM.gov.
 9. "Check public exclusions for UEI [a real public extract UEI]." → `search_exclusions` → matching exclusion records and source file name/date.
+10. "Which open solicitations mention liquidated damages in their attachments?" → `search_attachments` → notices with file, location and snippet.
 
 Negative (expected explanation, no invented notices):
 1. "Show opportunities archived in 2019." → no tool result can supply them. The client explains that archived notices aren't included.
