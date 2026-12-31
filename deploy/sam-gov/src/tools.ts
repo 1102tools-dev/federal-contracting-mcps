@@ -20,6 +20,7 @@ import {
   type AttachmentsBucket,
   type RawAttachmentBundle,
 } from "./attachments.ts";
+import {sameSecondVersions} from "./same-second.ts";
 import {changedWords} from "./word-diff.ts";
 
 // Hosted SAM.gov tools query separate D1 mirrors of public opportunities,
@@ -2315,17 +2316,6 @@ function oneNoticeCte(table: string, statusTable: string, hit: string) {
     FROM (SELECT 1) LEFT JOIN h`;
 }
 
-/** Versions of this notice posted in the same second (the file's PostedDate has no fractions of a second).
- *  The loader then picks the "latest" by notice ID, which matched SAM.gov in only 48 of 97 such pairs
- *  (December 2026: SPRMM126QKA71 showed the version without "The due date is now 04 January 2027" as
- *  current, and the real current version said "A newer version of this notice exists"). */
-export function sameSecondVersions(row: Row, siblings: Row[]): Row[] {
-  if (!row.posted_at) return [];
-  return siblings.filter(r => r && r.notice_id !== row.notice_id && r.posted_at === row.posted_at &&
-    r.notice_type === row.notice_type &&
-    (row.notice_type !== "Award Notice" || ((r.award_number ?? null) === (row.award_number ?? null) && (r.awardee ?? null) === (row.awardee ?? null))));
-}
-
 /** Replaces the "newer version" note with an honest one when the only "newer" version was posted in the same second. */
 export function applySameSecondVersionNotes(notes: string[], row: Row, siblings: Row[]): string[] {
   const ties = sameSecondVersions(row, siblings);
@@ -3144,6 +3134,9 @@ const quotedList = (words: string[], by = ", ") => words.map(word => JSON.string
 const inWords = (items: string[]): string => [...(items.length > 2 ? [items.slice(0, -2).join(", ")] : []), items.slice(-2).join(" and ")].join(", ");
 const someOf = (items: string[], most = 10): string => (items.length > most ? `${items.slice(0, most).join(", ")} and ${items.length - most} more` : inWords(items));
 
+/** Whether get_opportunity says of a notice that it may be the current version, though another posted in the same second has the label. */
+const mayBeCurrent = (notice: Row): boolean => Boolean(notice.same_second || (notice.same_second_versions && !notice.notes?.includes(NEWER_VERSION_NOTE)));
+
 /** The notice get_opportunity would open. The archive is asked only when the active notices do not settle it. */
 async function noticeFor(db: Database, args: Args, now: Date, historyDb?: Database, historyDbOlder?: Database): Promise<Row> {
   const which = args.notice_id ? {notice_id: args.notice_id} : {solicitation_number: args.solicitation_number};
@@ -3228,7 +3221,7 @@ const noticeOfRow = (row: Row): Row => ({
   notice_id: row.notice_id, title: row.title, solicitation_number: row.solicitation_number, notice_type: row.notice_type,
   agency: {department: row.department, sub_tier: row.sub_tier, office: row.office}, posted_at: easternTimestamp(row.posted_at),
   response_deadline: row.response_deadline, response_deadline_assumed_zone: assumedDeadlineZone(row),
-  ...(row.archived ? {archived: true, archived_on: row.archived_on} : {}), latest_version: row.is_latest === 1,
+  ...(row.archived ? {archived: true, archived_on: row.archived_on} : {}), latest_version: row.is_latest === 1, ...(row.same_second ? {same_second: true} : {}),
 });
 
 /** One notice's attachments after a search: its result, if anything was found, and what the notes say of its files. */
@@ -3269,7 +3262,7 @@ function lookOf(notice: Row, found: Inside, bundle: RawAttachmentBundle | null):
       notice_id: notice.notice_id, title: notice.title, solicitation_number: notice.solicitation_number, notice_type: notice.notice_type,
       department: notice.agency.department, sub_tier: notice.agency.sub_tier, office: notice.agency.office,
       posted_date: notice.posted_at?.slice(0, 10) ?? null, response_deadline: notice.response_deadline, response_deadline_assumed_zone: notice.response_deadline_assumed_zone,
-      ...(notice.archived ? {archived: true, archived_on: notice.archived_on} : {}), superseded_by_newer_version: notice.latest_version ? undefined : true, link,
+      ...(notice.archived ? {archived: true, archived_on: notice.archived_on} : {}), superseded_by_newer_version: notice.latest_version || mayBeCurrent(notice) ? undefined : true, link,
       matching_attachments: files.length, words_not_found: found.words_not_found, attachments_searched: found.files_searched,
       attachments_without_text: [...withoutText, ...unread], attachments: files,
     }} : {}),
@@ -3368,6 +3361,10 @@ export async function searchAttachments(db: Database, args: Args, now = new Date
   const withText = shared?.notices.filter(({inside}) => inside.files_searched) ?? [];
   const shares = shared && shared.sharing > 1 && withText.length
     ? [`${shared.sharing} notices share this solicitation number; the ${withText.length} with searchable attachment text ${withText.length === 1 ? "was" : "were all"} searched.`] : [];
+  // What was searched is not all there is when an earlier version has text of its own.
+  const earlier = shared?.earlier_with_text ?? 0;
+  const [theirs, many] = [shared && shared.sharing > 1, earlier > 1];
+  const earlierNote = !earlier ? [] : [`${many ? `Earlier versions of ${theirs ? "these notices" : "this notice"} have` : `An earlier version of ${theirs ? "one of these notices" : "this notice"} has`} attachment text. Set include_earlier_versions to true to search ${many ? "them" : "it"}.`];
   if (shared && withText.length > 1) {
     const looks: Look[] = [];
     // One at a time: the files of one notice can be tens of megabytes.
@@ -3377,19 +3374,16 @@ export async function searchAttachments(db: Database, args: Args, now = new Date
       looks.push(lookOf(noticeOfRow(row), inside, files));
     }
     return answer(looks.flatMap(({result}) => result ?? []), [
-      ...shares,
+      ...shares, ...earlierNote,
       ...insideNotes(looks, terms, keywordNotes),
     ], shared.index_updated_at);
   }
-  // Nothing to search in the current notices is not all there is when an earlier version has text.
-  const earlier = withText.length ? 0 : shared?.earlier_with_text ?? 0;
-  const [theirs, many] = [shared && shared.sharing > 1, earlier > 1];
-  const earlierNote = !earlier ? [] : [`${many ? `Earlier versions of ${theirs ? "these notices" : "this notice"} have` : `An earlier version of ${theirs ? "one of these notices" : "this notice"} has`} attachment text. Set include_earlier_versions to true to search ${many ? "them" : "it"}.`];
   const only = withText[0] ?? shared?.notices.find(({inside}) => inside.without_text.length) ?? shared?.notices[0];
   if (only) notice = noticeOfRow(only.row);
-  const [inside, bundle] = await Promise.all([only ? {state: "ok" as const, ...only.inside} : insideNotice(indexDb, {noticeId: notice.notice_id, ...how}), bundleOf(notice.notice_id)]);
+  const [inside, bundle] = await Promise.all([only ? {state: "ok" as const, ...only.inside} : insideNotice(indexDb, {noticeId: notice.notice_id, others: notice.same_second_versions, ...how}), bundleOf(notice.notice_id)]);
   if (inside.state !== "ok") return unavailable(inside.reason);
   const found: Inside = inside;
+  const twins = "others_with_text" in inside ? inside.others_with_text ?? [] : [];
   if (bundle === undefined) return unavailable("attachment_bundle");
   if (!found.indexed) {
     if (bundle?.files?.length) return notSearched(`This notice's attachments are being updated, so they cannot be searched for the moment. Try again later, or read them with get_opportunity.`);
@@ -3400,8 +3394,11 @@ export async function searchAttachments(db: Database, args: Args, now = new Date
   }
   const look = lookOf(notice, found, bundle);
   return answer(look.result ? [look.result] : [], [
-    ...shares, ...earlierNote, ...insideNotes([look], terms, keywordNotes, earlier ? null : shared?.newest ?? notice.notice_id),
-    ...(notice.latest_version ? [] : [`A newer version of this notice exists; in get_opportunity's answer for this one, related_notices entries with latest_version true are current.`]),
+    ...shares, ...earlierNote,
+    ...(twins.length ? [`Another version of this notice (${twins.join(", ")}) was posted in the same second (${notice.posted_at}) and has searchable attachment text; SAM.gov's file does not say which one is newer, so search it too, by its notice_id.`] : []),
+    ...insideNotes([look], terms, keywordNotes, earlier ? null : shared?.newest ?? notice.notice_id),
+    // Of one that may be the current version, what get_opportunity says of it.
+    ...(notice.latest_version ? [] : mayBeCurrent(notice) ? twins.length ? [] : (notice.notes ?? []).filter((note: string) => note.startsWith("Another version of this notice (")) : [`A newer version of this notice exists; in get_opportunity's answer for this one, related_notices entries with latest_version true are current.`]),
   ], found.index_updated_at);
 }
 
