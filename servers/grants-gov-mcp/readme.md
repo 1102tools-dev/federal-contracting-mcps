@@ -12,13 +12,13 @@ I built this first for university research and sponsored-programs offices. It wo
 
 ## Hosted setup (no key, no install)
 
-This server is Hosted only. It isn't in the Claude or ChatGPT directory, so you add it by its address:
+This server is Hosted only. Install it from the [Claude directory](https://claude.ai/plugins/id/plugin_01Sf91KQCJ2kVrfNyXj7iWZu), or add it by its address:
 
 ```text
 https://grants-gov.1102tools.com/mcp
 ```
 
-- **Claude:** Open [Connectors](https://claude.ai/customize/connectors), choose **Add**, then **Add custom connector**, and paste the address. On Team and Enterprise plans, an owner adds it first under **Organization settings → Connectors**.
+- **Claude:** Install it from the [Claude directory](https://claude.ai/plugins/id/plugin_01Sf91KQCJ2kVrfNyXj7iWZu). Or open [Connectors](https://claude.ai/customize/connectors), choose **Add**, then **Add custom connector**, and paste the address. On Team and Enterprise plans, an owner adds it first under **Organization settings → Connectors**.
 - **ChatGPT:** Open [Plugins](https://chatgpt.com/plugins), select the plus button, then **Add custom MCP server**. Paste the address and choose no authentication. Your workspace's settings may limit who can add one.
 - **Google Antigravity / other MCP clients:** Connect to the address above as a remote MCP server (Streamable HTTP).
 
