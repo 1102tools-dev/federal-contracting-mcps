@@ -1136,6 +1136,54 @@ export function solicitationMatchSql(column: string, count: number): string {
   return count <= 1 ? one : `(${Array.from({length: count}, () => one).join(" OR ")})`;
 }
 
+/** Endings some offices, most of all the VA, add to the number of a notice when they post its next stage or post it again. */
+const NUMBER_ENDINGS = [..."12345"].map(digit => `_${digit}`).concat([..."123"].flatMap(digit => [`_0${digit}`, `_00${digit}`, `_000${digit}`]));
+/** The spellings of a solicitation number, and for one typed without such an ending, those with it. */
+function numbersToSearch(typed: string): string[] {
+  const forms = solicitationNumberForms(typed), plain = typed.replace(/-/g, "");
+  return /^(?=.*\d)[A-Za-z0-9]{8,}$/.test(plain) ? [...forms, ...NUMBER_ENDINGS.map(ending => plain + ending)] : forms;
+}
+
+/** How get_opportunity reads a solicitation number. */
+interface NumberAsked {
+  typed: string;
+  /** Every number to look up. */
+  match: string[];
+  /** Those of them that are not what was asked for when a notice has the number as typed. */
+  others: string[];
+  /** The number was typed with an ending such as _1: only a notice with that very number is the answer. */
+  exact: boolean;
+  /** Whether `match` counts endings such as _1, by the rule search_attachments has. */
+  endings: boolean;
+}
+function numberAsked(typed: string): NumberAsked {
+  const ending = NUMBER_ENDINGS.find(ending => typed.endsWith(ending)) ?? "";
+  const plain = typed.slice(0, typed.length - ending.length), shared = numbersToSearch(plain);
+  const forms = solicitationNumberForms(typed);
+  if (shared.length === solicitationNumberForms(plain).length) return {typed, match: forms, others: forms.slice(1), exact: false, endings: false};
+  const rest = shared.filter(number => !sameNumber(number, typed));
+  return {typed, match: [typed, ...rest], others: ending ? rest : forms.slice(1), exact: ending !== "", endings: true};
+}
+const sameNumber = (a: unknown, b: unknown): boolean => String(a ?? "").toUpperCase() === String(b ?? "").toUpperCase();
+const isOther = (asked: NumberAsked, row: Row): boolean => asked.others.some(number => sameNumber(number, row.solicitation_number));
+
+/** Says which other notices share the number, when an ending such as _1 is what tells some of them apart. `siblings` are the
+ *  notices found with it, earlier versions among them, which are not counted; `cut` when there are more than those. */
+function sharedNumberNote(asked: NumberAsked | undefined, row: Row, siblings: Row[], isArchived: boolean, cut: boolean): string[] {
+  if (!asked?.endings) return [];
+  const others = [...new Map(siblings.filter(r => r.is_latest === 1 && r.notice_id !== row.notice_id).map(r => [r.notice_id, r])).values()]
+    .sort((a, b) => String(b.posted_at ?? "").localeCompare(String(a.posted_at ?? "")));
+  if (!others.some(r => !sameNumber(r.solicitation_number, row.solicitation_number))) return [];
+  if (![row, ...others].some(r => NUMBER_ENDINGS.some(ending => String(r.solicitation_number ?? "").endsWith(ending)))) return [];
+  const passedOver = new Set(others.filter(r => String(r.posted_at ?? "") > String(row.posted_at ?? "")).map(r =>
+    r.archived_on && !isArchived ? "archived notices" : NO_RESPONSE_TYPES.includes(r.notice_type) && !NO_RESPONSE_TYPES.includes(row.notice_type) ? "award notices and justifications" : ""));
+  const which = asked.exact || passedOver.has("") ? (sameNumber(row.solicitation_number, asked.typed) ? "; this one has the number as typed" : "")
+    : `; this is the newest${passedOver.size ? `, not counting ${[...passedOver].sort().reverse().join(" or ")}` : ""}`;
+  const named = others.map(r => `${r.solicitation_number} (${r.notice_type}, posted ${String(r.posted_at ?? r.posted_date).slice(0, 10)}${r.archived_on ? ", archived" : ""}, notice_id ${r.notice_id})`);
+  return [`${cut && others.length >= 20 ? "At least " : ""}${others.length + 1} notices share this solicitation number, counting those with an ending such as _1${which}. `
+    + (others.length === 1 ? `The other is ${named[0]}. Pass its notice_id to open it.` : `The others are ${someOf(named)}. Pass a notice_id to open one.`)];
+}
+
 export function buildQuery(args: Args, now: Date, opts: QueryOptions = {}): Query {
   const table = opts.archivedTable ? "archived_opportunities" : "opportunities";
   const ftsTable = opts.archivedTable ? "archived_opportunities_fts" : "opportunities_fts";
@@ -2376,15 +2424,17 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
   return withSpellingSuggestions(shortArgs, first, once);
 }
 
-function oneNoticeCte(table: string, statusTable: string, hit: string) {
-  const sibling = "r.solicitation_number = h.solicitation_number COLLATE NOCASE AND r.notice_id != h.notice_id";
+const numberIn = (column: string, count: number) => `${column} COLLATE NOCASE IN (${Array.from({length: count}, () => "?").join(", ")})`;
+/** `numbers`: how many solicitation numbers to list notices of, bound twice after the hit's own; without it, those with the hit's number. */
+function oneNoticeCte(table: string, statusTable: string, hit: string, numbers = 0) {
+  const sibling = `${numbers ? numberIn("r.solicitation_number", numbers) : "r.solicitation_number = h.solicitation_number COLLATE NOCASE"} AND r.notice_id != h.notice_id`;
   const extraRelated = table === "archived_opportunities" ? ", 'archived_on', archived_on" : "";
   return `WITH h AS MATERIALIZED (${hit})
     SELECT h.*, (SELECT value FROM ${statusTable} WHERE key = 'file_date') AS file_date_json,
       (SELECT value FROM ${statusTable} WHERE key = '${LOADING_KEY}') AS loading_json,
       (SELECT value FROM ${statusTable} WHERE key = '${INCOMPLETE_KEY}') AS incomplete_json,
       CASE WHEN coalesce(h.solicitation_number, '') = '' THEN '[]' ELSE (SELECT json_group_array(json_object(
-        'notice_id', notice_id, 'notice_type', notice_type, 'title', title, 'posted_date', posted_date,
+        'notice_id', notice_id, 'solicitation_number', solicitation_number, 'notice_type', notice_type, 'title', title, 'posted_date', posted_date,
         'posted_at', posted_at, 'response_deadline', response_deadline, 'award_number', award_number,
         'awardee', awardee, 'award_amount', award_amount, 'is_latest', is_latest${extraRelated}))
         FROM (SELECT r.* FROM ${table} r WHERE ${sibling} ORDER BY r.is_latest DESC, r.posted_at DESC LIMIT 20)) END AS related_json,
@@ -2435,9 +2485,10 @@ export function archivedOnSamNote(row: Row, now: Date): string | undefined {
 
 const NEWER_VERSION_NOTE = "A newer version of this notice exists; related_notices entries with latest_version true are current.";
 
-function formatRelatedItem(raw: Row, isArchived: boolean) {
+function formatRelatedItem(raw: Row, isArchived: boolean, of: Row) {
   return {
     notice_id: raw.notice_id,
+    ...(raw.solicitation_number && !sameNumber(raw.solicitation_number, of.solicitation_number) ? {solicitation_number: raw.solicitation_number} : {}),
     notice_type: raw.notice_type,
     title: raw.title,
     posted_date: raw.posted_date,
@@ -2698,22 +2749,25 @@ export async function getOpportunity(
   }
   const hasBucket = Boolean(attachmentsR2);
   let activeHit: string, histHit: string, hitParams: unknown[];
+  const asked = id === undefined && sol !== undefined ? numberAsked(sol) : undefined;
+  const numbers = asked?.endings ? asked.match.length : 0;
   if (id !== undefined) {
     if (!NOTICE_ID.test(id)) throw new ToolError("notice_id must be the 32-character hexadecimal notice ID from SAM.gov.");
     activeHit = "SELECT * FROM opportunities WHERE notice_id = ?";
     histHit = "SELECT * FROM archived_opportunities WHERE notice_id = ?";
     hitParams = [id.toLowerCase()];
-  } else if (sol !== undefined) {
+  } else if (asked) {
     // Prefer the solicitation (or other current notice) over the award
     // notices and justifications that share its number.
     const awardFirst = `notice_type IN (${NO_RESPONSE_TYPES.map(() => "?").join(", ")})`;
-    // The number as typed first, then its other spellings, with and without dashes, as search_opportunities reads it.
-    const forms = solicitationNumberForms(sol);
-    const match = solicitationMatchSql("solicitation_number", forms.length);
-    const asTyped = forms.length > 1 ? "solicitation_number = ? COLLATE NOCASE DESC, " : "";
-    activeHit = `SELECT * FROM opportunities WHERE ${match} ORDER BY ${asTyped}is_latest DESC, ${awardFirst}, posted_at DESC LIMIT 1`;
-    histHit = `SELECT * FROM archived_opportunities WHERE ${match} ORDER BY ${asTyped}is_latest DESC, ${awardFirst}, posted_at DESC LIMIT 1`;
-    hitParams = [...forms, ...(asTyped ? [sol] : []), ...NO_RESPONSE_TYPES];
+    // The number as typed first, then its other spellings, with and without dashes, as search_opportunities reads it. One
+    // typed without an ending such as _1 is also that of the notices with one, and the newest of them all is opened.
+    const {match, others} = asked;
+    const hit = (table: string) => `SELECT * FROM ${table} WHERE ${numbers ? numberIn("solicitation_number", match.length) : solicitationMatchSql("solicitation_number", match.length)} ORDER BY `
+      + (others.length ? `(${numberIn("solicitation_number", others.length)} AND EXISTS (SELECT 1 FROM ${table} WHERE solicitation_number = ? COLLATE NOCASE)), ` : "")
+      + `is_latest DESC, ${awardFirst}, posted_at DESC LIMIT 1`;
+    [activeHit, histHit] = [hit("opportunities"), hit("archived_opportunities")];
+    hitParams = [...match, ...(others.length ? [...others, asked.typed] : []), ...NO_RESPONSE_TYPES, ...(numbers ? [...match, ...match] : [])];
   } else {
     throw new ToolError("Pass notice_id or solicitation_number.");
   }
@@ -2727,11 +2781,11 @@ export async function getOpportunity(
   earlyBundlePromise?.catch(() => {});
 
   if (!historyDb) {
-    const [row] = (await db.prepare(oneNoticeCte("opportunities", "load_status", activeHit)).bind(...hitParams).all<Row>()).results;
+    const [row] = (await db.prepare(oneNoticeCte("opportunities", "load_status", activeHit, numbers)).bind(...hitParams).all<Row>()).results;
     if (loadingMarkerFresh(row?.loading_json, now)) throw new ToolError(REFRESHING);
     const asOf = row?.file_date_json ? JSON.parse(row.file_date_json) : null;
     const {notes: freshnessNotes, ...freshness} = opportunityFreshness(asOf, now, row?.incomplete_json);
-    if (!row?.notice_id) {
+    if (!row?.notice_id || (asked?.exact && isOther(asked, row))) {
       earlyBundlePromise?.catch(() => {});
       return {
         found: false,
@@ -2742,7 +2796,7 @@ export async function getOpportunity(
         ...(id ? {link: publicLink(id.toLowerCase())} : {}),
       };
     }
-    const related = (JSON.parse(row.related_json) as Row[]).map(r => formatRelatedItem(r, false));
+    const related = (JSON.parse(row.related_json) as Row[]).map(r => formatRelatedItem(r, false, row));
     const relatedTotal: number = row.related_total;
     let bundle: RawAttachmentBundle | null = null;
     let bundleError = false;
@@ -2758,6 +2812,7 @@ export async function getOpportunity(
     }
     const att = resolveOpportunityAttachmentsFromBundle(hasBucket, bundle, row.notice_id, attachmentOpts);
     const notes = buildAttachmentNotes(att, freshnessNotes, requestedSpecificAttachment, isWithin90Days(row.posted_at, now), bundleError);
+    notes.unshift(...sharedNumberNote(asked, row, JSON.parse(row.related_json) as Row[], false, relatedTotal > related.length));
     if (requestedSpecificAttachment && att.attachmentText) {
       if (attachmentOffset >= att.attachmentText.total_chars && att.attachmentText.total_chars > 0) {
         notes.push(`attachment_offset (${attachmentOffset}) is at or past the end of this file (${att.attachmentText.total_chars} characters).`);
@@ -2782,7 +2837,7 @@ export async function getOpportunity(
     if (row.is_latest === 0) notes.unshift(NEWER_VERSION_NOTE);
     const archivedToday = archivedOnSamNote(row, now);
     if (archivedToday) notes.unshift(archivedToday);
-    const sameSecond = applySameSecondVersionNotes(notes, row, JSON.parse(row.related_json) as Row[]);
+    const sameSecond = applySameSecondVersionNotes(notes, row, (JSON.parse(row.related_json) as Row[]).filter(r => sameNumber(r.solicitation_number, row.solicitation_number)));
     const zoneNote = zonelessDeadlineNote(row);
     if (zoneNote) notes.push(zoneNote);
     if (relatedTotal > related.length) notes.push(`${relatedTotal} other notices share this solicitation number; ${related.length} are listed.`);
@@ -2842,7 +2897,7 @@ export async function getOpportunity(
 
   if (id !== undefined) {
     try {
-      activeRes = await db.prepare(oneNoticeCte("opportunities", "load_status", activeHit)).bind(...hitParams).all<Row>();
+      activeRes = await db.prepare(oneNoticeCte("opportunities", "load_status", activeHit, numbers)).bind(...hitParams).all<Row>();
     } catch (err) {
       earlyBundlePromise?.catch(() => {});
       throw err;
@@ -2855,20 +2910,20 @@ export async function getOpportunity(
       [histSettled, olderSettled] = await Promise.allSettled([
         changeStmt
           ? (historyDb.batch
-              ? historyDb.batch([historyDb.prepare(oneNoticeCte("archived_opportunities", "history_status", histHit)).bind(...hitParams), changeStmt]) as Promise<[{results: Row[]}, {results: Row[]}]>
-              : Promise.all([historyDb.prepare(oneNoticeCte("archived_opportunities", "history_status", histHit)).bind(...hitParams).all<Row>(), changeStmt.all<Row>()]))
-          : historyDb.prepare(oneNoticeCte("archived_opportunities", "history_status", histHit)).bind(...hitParams).all<Row>().then(r => [r, {results: [] as Row[]}] as [{results: Row[]}, {results: Row[]}]),
+              ? historyDb.batch([historyDb.prepare(oneNoticeCte("archived_opportunities", "history_status", histHit, numbers)).bind(...hitParams), changeStmt]) as Promise<[{results: Row[]}, {results: Row[]}]>
+              : Promise.all([historyDb.prepare(oneNoticeCte("archived_opportunities", "history_status", histHit, numbers)).bind(...hitParams).all<Row>(), changeStmt.all<Row>()]))
+          : historyDb.prepare(oneNoticeCte("archived_opportunities", "history_status", histHit, numbers)).bind(...hitParams).all<Row>().then(r => [r, {results: [] as Row[]}] as [{results: Row[]}, {results: Row[]}]),
         historyDbOlder
-          ? historyDbOlder.prepare(oneNoticeCte("archived_opportunities", "history_status", histHit)).bind(...hitParams).all<Row>()
+          ? historyDbOlder.prepare(oneNoticeCte("archived_opportunities", "history_status", histHit, numbers)).bind(...hitParams).all<Row>()
           : Promise.resolve(null),
       ]);
     }
   } else {
     const [activeSettled, hs, os] = await Promise.allSettled([
-      db.prepare(oneNoticeCte("opportunities", "load_status", activeHit)).bind(...hitParams).all<Row>(),
-      historyDb.prepare(oneNoticeCte("archived_opportunities", "history_status", histHit)).bind(...hitParams).all<Row>().then(r => [r, {results: [] as Row[]}] as [{results: Row[]}, {results: Row[]}]),
+      db.prepare(oneNoticeCte("opportunities", "load_status", activeHit, numbers)).bind(...hitParams).all<Row>(),
+      historyDb.prepare(oneNoticeCte("archived_opportunities", "history_status", histHit, numbers)).bind(...hitParams).all<Row>().then(r => [r, {results: [] as Row[]}] as [{results: Row[]}, {results: Row[]}]),
       historyDbOlder
-        ? historyDbOlder.prepare(oneNoticeCte("archived_opportunities", "history_status", histHit)).bind(...hitParams).all<Row>()
+        ? historyDbOlder.prepare(oneNoticeCte("archived_opportunities", "history_status", histHit, numbers)).bind(...hitParams).all<Row>()
         : Promise.resolve(null),
     ]);
     if (activeSettled.status === "rejected") {
@@ -2886,12 +2941,13 @@ export async function getOpportunity(
   let actRow = activeRes.results[0];
   let histRow = histBatch?.[0]?.results?.[0];
   let olderRow = olderRes?.results?.[0];
-  if (id === undefined && sol !== undefined) {
+  // What was found with the number, for the list of notices that share it, whether or not it is the answer.
+  const [actHit, histFound, olderFound] = [actRow, histRow, olderRow];
+  if (asked) {
     // A notice filed under the number as typed, active or archived, is the answer; one filed under another
-    // spelling of it only when there is none.
-    const typed = (r: Row | undefined): boolean => String(r?.solicitation_number ?? "").toUpperCase() === sol.toUpperCase();
-    if ([actRow, histRow, olderRow].some(r => r?.notice_id && typed(r))) {
-      const keep = <T extends Row | undefined>(r: T): T => !r?.notice_id || typed(r) ? r : {...r, notice_id: null};
+    // spelling of it only when there is none, and one with another ending never when an ending was typed.
+    if (asked.exact || [actRow, histRow, olderRow].some(r => r?.notice_id && sameNumber(r.solicitation_number, asked.typed))) {
+      const keep = <T extends Row | undefined>(r: T): T => !r?.notice_id || !isOther(asked, r) ? r : {...r, notice_id: null};
       [actRow, histRow, olderRow] = [keep(actRow), keep(histRow), keep(olderRow)];
     }
   }
@@ -2941,6 +2997,10 @@ export async function getOpportunity(
   // Collect cross-DB siblings sharing the same solicitation number across active + all archive shards
   let activeSiblings: Row[] = actRow?.notice_id ? JSON.parse(actRow.related_json) : [];
   let activeSibTotal: number = actRow?.notice_id ? actRow.related_total : 0;
+  if (numbers && !actRow?.notice_id && actHit?.notice_id) {
+    activeSiblings = [actHit, ...JSON.parse(actHit.related_json) as Row[]].filter(r => r.notice_id !== row.notice_id);
+    activeSibTotal = Number(actHit.related_total) + 1;
+  }
 
   const collectArchShard = async (shardDb: Database | undefined, shardHit: Row | undefined): Promise<{rows: Row[]; total: number}> => {
     if (!shardDb) return {rows: [], total: 0};
@@ -3022,7 +3082,7 @@ export async function getOpportunity(
     const [sib, changes] = await Promise.all([
       sibStmt
         ? sibStmt.all<Row>().then(({results: extra}) => ({rows: extra, total: Number(extra[0]?._tot ?? 0)}))
-        : collectArchShard(historyDb, histRow),
+        : collectArchShard(historyDb, numbers ? histFound : histRow),
       solChangeStmt
         ? solChangeStmt.all<Row>().then(r => r.results as Row[])
         : Promise.resolve(null),
@@ -3040,7 +3100,7 @@ export async function getOpportunity(
         ).bind(row.solicitation_number, row.notice_id).all<Row>()
       : Promise.resolve(null),
     runHistHop2(),
-    olderSettled.status === "fulfilled" ? collectArchShard(historyDbOlder, olderRow) : Promise.resolve({rows: [] as Row[], total: 0}),
+    olderSettled.status === "fulfilled" ? collectArchShard(historyDbOlder, numbers ? olderFound : olderRow) : Promise.resolve({rows: [] as Row[], total: 0}),
     bundlePromise,
   ]);
   const activeExtra = activeExtraRes.status === "fulfilled" ? activeExtraRes.value : null;
@@ -3116,11 +3176,12 @@ export async function getOpportunity(
     if (a.arch !== b.arch) return a.arch ? 1 : -1;
     return String(b.r.posted_at ?? b.r.posted_date ?? "").localeCompare(String(a.r.posted_at ?? a.r.posted_date ?? ""));
   });
-  const related = combinedRaw.slice(0, 20).map(x => formatRelatedItem(x.r, x.arch));
+  const related = combinedRaw.slice(0, 20).map(x => formatRelatedItem(x.r, x.arch, row));
   const relatedTotal = activeSibTotal + archivedSibTotal;
 
   const att = resolveOpportunityAttachmentsFromBundle(hasBucket, bundle, row.notice_id, attachmentOpts);
   const notes = buildAttachmentNotes(att, freshnessNotes, requestedSpecificAttachment, !isArchived && isWithin90Days(row.posted_at, now), bundleError);
+  notes.unshift(...sharedNumberNote(asked, row, combinedRaw.map(x => x.r), isArchived, relatedTotal > combinedRaw.length));
   if (requestedSpecificAttachment && att.attachmentText) {
     if (attachmentOffset >= att.attachmentText.total_chars && att.attachmentText.total_chars > 0) {
       notes.push(`attachment_offset (${attachmentOffset}) is at or past the end of this file (${att.attachmentText.total_chars} characters).`);
@@ -3149,7 +3210,7 @@ export async function getOpportunity(
   if (row.is_latest === 0) notes.unshift(NEWER_VERSION_NOTE);
   const archivedToday = isArchived ? undefined : archivedOnSamNote(row, now);
   if (archivedToday) notes.unshift(archivedToday);
-  const sameSecond = applySameSecondVersionNotes(notes, row, combinedRaw.map(x => x.r));
+  const sameSecond = applySameSecondVersionNotes(notes, row, combinedRaw.map(x => x.r).filter(r => sameNumber(r.solicitation_number, row.solicitation_number)));
   const zoneNote = zonelessDeadlineNote(row);
   if (zoneNote) notes.push(zoneNote);
   if (relatedTotal > related.length) notes.push(`${relatedTotal} other notices share this solicitation number; ${related.length} are listed.`);
@@ -3217,22 +3278,14 @@ const mayBeCurrent = (notice: Row): boolean => Boolean(notice.same_second || (no
 async function noticeFor(db: Database, args: Args, now: Date, historyDb?: Database, historyDbOlder?: Database): Promise<Row> {
   const which = args.notice_id ? {notice_id: args.notice_id} : {solicitation_number: args.solicitation_number};
   const active: Row = await getOpportunity(db, which, now);
-  const typed = str(args, "solicitation_number", 100)?.toUpperCase();
-  if (!historyDb || (active.found && (args.notice_id || active.solicitation_number?.toUpperCase() === typed))) return active;
+  const typed = str(args, "solicitation_number", 100);
+  if (!historyDb || (active.found && (args.notice_id || !typed || !isOther(numberAsked(typed), active)))) return active;
   return await getOpportunity(db, which, now, historyDb, historyDbOlder) as Row;
 }
 
 /** Whether OR stands between the words, outside quotes. In one notice each word is looked for separately, which is what it asks for. */
 const eitherWord = (args: Args): boolean => /(?<!\S)OR(?!\S)/.test(String(args.keywords).replace(/["\u201c\u201d][^"\u201c\u201d]*["\u201c\u201d]/g, " "));
 const EVERY_WORD = "OR was ignored: every word in keywords is required. To find notices with any one of the words, search for each in a call of its own.";
-
-/** Endings some offices, most of all the VA, add to the number of a notice when they post its next stage or post it again. */
-const NUMBER_ENDINGS = [..."12345"].map(digit => `_${digit}`).concat([..."123"].flatMap(digit => [`_0${digit}`, `_00${digit}`, `_000${digit}`]));
-/** The spellings of a solicitation number, and for one typed without such an ending, those with it. */
-function numbersToSearch(typed: string): string[] {
-  const forms = solicitationNumberForms(typed), plain = typed.replace(/-/g, "");
-  return /^(?=.*\d)[A-Za-z0-9]{8,}$/.test(plain) ? [...forms, ...NUMBER_ENDINGS.map(ending => plain + ending)] : forms;
-}
 
 /** search_attachments across notices: one result for each notice that passes the filters and has every word in one attachment. */
 async function searchAcross(db: Database, args: Args, terms: Terms, keywordNotes: string[], now: Date, historyDb?: Database, historyDbOlder?: Database, indexDb?: Database): Promise<Row> {
