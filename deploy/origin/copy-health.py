@@ -38,6 +38,9 @@ check runs on the origin server itself and looks for:
   the live API answered) or passes taking over most calls
 - SAM attachments job (sam-attachments-sync.service): status.json ok:false, or
   no run for ATTACHMENTS_MAX_RUN_AGE_HOURS
+- SAM attachment search index, from the same status.json: last updated more than
+  ATTACHMENTS_INDEX_MAX_BEHIND_HOURS before the job's last run with notices still to
+  index, not there to be searched (missing, unreadable or not built yet), or with no update time
 - SAM entity copy (sam-entities-sync.service), once set up: status.json ok:false, no
   successful run for ENTITIES_MAX_RUN_AGE_HOURS, entity updates more than
   ENTITIES_MAX_UPDATE_AGE_DAYS behind, or an exclusions file older than
@@ -107,6 +110,7 @@ COPY_PASS_MIN = 20
 COPY_PASS_SHARE = 0.9
 ATTACHMENTS_STATUS = Path(os.environ.get("SAM_ATTACHMENTS_STATUS", str(VAR / "sam-attachments" / "status.json")))
 ATTACHMENTS_MAX_RUN_AGE_HOURS = 9  # runs every 4 hours
+ATTACHMENTS_INDEX_MAX_BEHIND_HOURS = 24  # each run ends by updating the search index
 ENTITIES_STATUS = Path(os.environ.get("SAM_ENTITIES_STATUS", str(VAR / "sam-entities" / "status.json")))
 ENTITIES_MAX_RUN_AGE_HOURS = 7  # runs every 2 hours
 ENTITIES_MAX_UPDATE_AGE_DAYS = 2  # updates_through is the last finished SAM.gov day; normally 1 behind
@@ -307,7 +311,32 @@ def attachments_problems(path: Path, now: dt.datetime) -> tuple[list[str], list[
         out.append("sam-attachments: status.json has no last_run_at")
     elif days * 24 > ATTACHMENTS_MAX_RUN_AGE_HOURS:
         out.append(f"sam-attachments: last run {status['last_run_at'][:16]}Z, {days * 24:.0f} hours ago")
-    return out, []
+    return out + attachments_index_problems(status), []
+
+
+def attachments_index_problems(status: dict) -> list[str]:
+    """The attachment search index against the job's last run, from the `index` block of its status.json
+    (sam_attachments_index.py status(), read from the index itself after the run's index step)."""
+    ran = status.get("last_run_at")
+    if age_days(ran, now_utc()) is None:
+        return []  # attachments_problems reports it
+    index = status.get("index")
+    if not isinstance(index, dict):
+        return ["sam-attachments: status.json says nothing about the search index"]
+    if index.get("error"):
+        if re.search(r"\b(locked|busy)\b", str(index["error"])):
+            return []  # in use when the job looked: no verdict until its next run
+        return [f"sam-attachments: search index unreadable ({str(index['error']).split(':', 1)[0][:60]})"]
+    if not index.get("serving"):
+        return ["sam-attachments: search index missing, unreadable or not built yet"]
+    updated = index.get("last_updated")
+    if age_days(updated, now_utc()) is None:
+        return ["sam-attachments: search index has no update time"]
+    hours = (parse_time(ran) - parse_time(updated)).total_seconds() / 3600
+    # A run that finds nothing to index leaves the time as it was: an index with no notices left is in step.
+    if hours > ATTACHMENTS_INDEX_MAX_BEHIND_HOURS and index.get("notices_left") != 0:
+        return [f"sam-attachments: search index last updated {updated[:16]}Z, {hours:.0f} hours before the job's last run"]
+    return []
 
 
 def entities_problems(path: Path, now: dt.datetime) -> tuple[list[str], list[str]]:

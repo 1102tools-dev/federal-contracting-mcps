@@ -259,10 +259,11 @@ def test_attachments_status(tmp_path: Path) -> None:
     status = tmp_path / "status.json"
     problems, warnings = ch.attachments_problems(status, NOW)
     assert problems == [] and "not found" in warnings[0]
-    status.write_text(json.dumps({"ok": True, "last_run_at": "2026-12-18T20:30:00+00:00"}))
+    index = {"serving": True, "last_updated": "2026-12-18T12:20:00+00:00", "notices_left": 0}
+    status.write_text(json.dumps({"ok": True, "last_run_at": "2026-12-18T20:30:00+00:00", "index": index}))
     assert ch.attachments_problems(status, NOW) == ([], [])
     status.write_text(json.dumps({
-        "ok": False, "last_run_at": "2026-12-18T12:30:00+00:00",
+        "ok": False, "last_run_at": "2026-12-18T12:30:00+00:00", "index": index,
         "last_error": "processed 1206 changed notices but uploaded 0 (s3_head_http_403=900); "
                       "newest extracted posted_date 2026-12-16 is 2.0 days behind (limit 1)"}))
     problems, _ = ch.attachments_problems(status, NOW)
@@ -272,6 +273,74 @@ def test_attachments_status(tmp_path: Path) -> None:
         "sam-attachments: last run 2026-12-18T12:30Z, 12 hours ago"]
     status.write_text("{")
     assert ch.attachments_problems(status, NOW)[0] == ["sam-attachments: status.json unreadable (JSONDecodeError)"]
+
+
+def test_attachments_index_a_day_behind_its_job(tmp_path: Path) -> None:
+    path = tmp_path / "status.json"
+
+    def found(last_run_at: str | None = "2026-12-18T23:00:00+00:00", **status) -> list[str]:
+        path.write_text(json.dumps({"ok": True, "last_run_at": last_run_at, **status}))
+        problems, warnings = ch.attachments_problems(path, NOW)
+        assert warnings == []
+        return problems
+
+    def index(updated: str | None, left: int | None = 5, **more) -> dict:
+        return {"mode": "on", "serving": True, "last_updated": updated, "notices_left": left, **more}
+
+    assert found(index=index("2026-12-18T22:59:00+00:00")) == []
+    assert found(index=index("2026-12-17T23:00:00+00:00")) == []  # a day, and no more
+    behind = found(index=index("2026-12-17T22:00:00+00:00"))
+    assert behind == ["sam-attachments: search index last updated 2026-12-17T22:00Z, 25 hours before the job's last run"]
+    assert found(index=index("2026-12-17T22:00:00+00:00", None)) == behind
+    # Nothing to index in all that time: in step, though its time is old.
+    assert found(index=index("2026-12-17T22:00:00+00:00", 0)) == []
+
+    missing = found(index=index(None, 9, serving=False))
+    assert missing == ["sam-attachments: search index missing, unreadable or not built yet"]
+    assert found(index=index("2026-12-18T22:59:00+00:00", 9, serving=False)) == missing  # being built: not searched yet
+    for updated in (None, "soon"):
+        assert found(index=index(updated)) == ["sam-attachments: search index has no update time"]
+    assert found() == ["sam-attachments: status.json says nothing about the search index"]
+    assert found(index={"mode": "on", "error": "DatabaseError: file is not a database"}) == [
+        "sam-attachments: search index unreadable (DatabaseError)"]
+    assert found(index={"mode": "on", "error": "OperationalError: database is locked"}) == []  # no verdict
+
+    # Without the job's last run there is nothing to compare with.
+    assert found(None, index=index(None, serving=False)) == ["sam-attachments: status.json has no last_run_at"]
+    # A job that stopped is reported once, as that.
+    assert found("2026-12-18T12:30:00+00:00", index=index("2026-12-18T12:29:00+00:00")) == [
+        "sam-attachments: last run 2026-12-18T12:30Z, 12 hours ago"]
+
+    # Still the same problem at later runs, and on the card of the job's other problems.
+    later = found("2026-12-19T00:30:00+00:00", index=index("2026-12-17T22:00:00+00:00"))
+    assert later != behind and ch.problem_key(later[0]) == ch.problem_key(behind[0])
+    assert {ch.area(p)[0] for p in behind + missing} == {"SAM.gov attachments"}
+
+
+def test_attachments_index_status_as_the_job_writes_it(tmp_path: Path) -> None:
+    """The fields read here are the ones sam_attachments_index.py status() gives."""
+    source = importlib.util.spec_from_file_location("sam_attachments_index", ROOT / "deploy" / "origin" / "sam_attachments_index.py")
+    job = importlib.util.module_from_spec(source)
+    source.loader.exec_module(job)
+    bundles = tmp_path / "sam-attachments.sqlite"
+    with sqlite3.connect(bundles) as db:
+        db.execute("CREATE TABLE objects (key TEXT PRIMARY KEY, body BLOB, updated_at TEXT)")
+    db.close()
+
+    def found(hours: float) -> list[str]:
+        ran = (ch.now_utc() + dt.timedelta(hours=hours)).isoformat()
+        return ch.attachments_index_problems({"last_run_at": ran, "index": job.status(bundles)})
+
+    assert found(0) == ["sam-attachments: search index missing, unreadable or not built yet"]
+    job.update(bundles, budget_s=60)
+    assert found(0) == found(30) == []  # no notice waits
+    with sqlite3.connect(bundles) as db:
+        db.execute("INSERT INTO objects VALUES (?, x'00', '2026-12-18T00:00:00+00:00')", (f"notices/{'a' * 32}.json.gz",))
+    db.close()
+    assert found(0) == []
+    assert len(found(30)) == 1 and "search index last updated" in found(30)[0]
+    bundles.with_name("sam-attachments-index.sqlite").write_bytes(b"not a database" * 100)
+    assert found(0) == ["sam-attachments: search index missing, unreadable or not built yet"]
 
 
 def test_updater_stamp(tmp_path: Path) -> None:
