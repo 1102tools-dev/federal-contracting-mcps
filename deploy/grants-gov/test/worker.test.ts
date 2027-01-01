@@ -103,8 +103,12 @@ test("landing page, public pages, methods, origins, body limits and message kind
   const landing = await worker.fetch(new Request(`${URL_BASE}/`), env());
   assert.deepEqual([landing.status, await landing.text()], [200, "Grants.gov MCP by 1102tools. Connect at /mcp."]);
   assert.equal((await worker.fetch(new Request(`${URL_BASE}/nope`), env())).status, 404);
-  assert.deepEqual(Object.keys(publicDocs), ["/support", "/privacy", "/terms"]);
-  for (const path of Object.keys(publicDocs)) {
+  assert.deepEqual(Object.keys(publicDocs), ["/.well-known/openai-apps-challenge", "/support", "/privacy", "/terms"]);
+  // The ChatGPT directory's domain check reads this token as the whole page.
+  const challenge = await worker.fetch(new Request(`${URL_BASE}/.well-known/openai-apps-challenge`), env());
+  assert.deepEqual([challenge.status, await challenge.text()], [200, publicDocs["/.well-known/openai-apps-challenge"]]);
+  assert.match(publicDocs["/.well-known/openai-apps-challenge"], /^[A-Za-z0-9_-]{43}$/);
+  for (const path of ["/support", "/privacy", "/terms"]) {
     const page = await worker.fetch(new Request(URL_BASE + path), env());
     assert.deepEqual([page.status, page.headers.get("Content-Type")], [200, "text/plain; charset=utf-8"]);
     assert.match(await page.text(), /^Grants\.gov by 1102tools/);
