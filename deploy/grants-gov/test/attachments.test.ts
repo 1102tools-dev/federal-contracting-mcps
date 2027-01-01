@@ -584,7 +584,7 @@ test("get_grant's attachments are the same read from R2 as from the attachments 
   for (const args of calls) assert.deepEqual(await call("get_grant", args, backup), await call("get_grant", args), JSON.stringify(args));
 });
 
-test("search_attachments is unavailable there, says so, and reads nothing", async () => {
+test("search_attachments without the D1 copy (attachments-copy.test.ts) is unavailable there, says so, and reads nothing", async () => {
   const bucket = buildBucket();
   assert.equal(await failed("search_attachments", {keywords: "telehealth"}, {DB: main, ATTACHMENTS: bucket}),
     "Error executing tool search_attachments: Attachment search is unavailable right now. Try again shortly. search_grants still works, and get_grant still opens an opportunity's attachments.");

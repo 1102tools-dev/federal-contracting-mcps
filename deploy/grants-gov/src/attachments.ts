@@ -2,9 +2,9 @@
 // The origin server reads it from a second SQLite file beside the main one
 // (ATTACHMENTS_DB, src/origin.ts), which also has the word index search_attachments uses.
 // The Worker, answering while that server cannot, reads one opportunity's bundle
-// from R2 (ATTACHMENTS) and has no index, so it cannot search. A file or a
-// bucket that is missing, empty or failing fails only a call that asks for what is
-// in it: a search, or one attachment's text. Any other answer says so in a note.
+// from R2 (ATTACHMENTS), and searches a D1 copy of that file (ATTACHMENTS_INDEX) with the
+// same queries. A file, bucket or copy that is missing, empty or failing fails only a call
+// that asks for what is in it: a search, or one attachment's text. Any other answer says so in a note.
 import {ToolError, quoted, spaced} from "./args.ts";
 import {NOTED_FILES, apart, isDoubtful, isIn, isNotIn, placesOf, plainText, type Exact} from "./exact.ts";
 import {note, type Note} from "./notes.ts";
@@ -23,7 +23,18 @@ export interface AttachmentsEnv {
   ATTACHMENTS_DB?: Database;
   /** The Worker's bucket: opportunities/<id>.json.gz and _status.json. */
   ATTACHMENTS?: Bucket;
+  /** The Worker's D1 copy of the attachments file, for searches only: one attachment's text comes whole from the bucket,
+   * which is replaced an opportunity at a time and so can be read while the copy is being brought up to date. */
+  ATTACHMENTS_INDEX?: Database;
 }
+
+/** Where attachments are searched. `copy`: in the Worker's D1 copy. The origin server's file is replaced whole; the copy is changed
+ * in place, and has no last_run_at while that takes more than one transaction. */
+export interface Index {
+  db: Database;
+  copy: boolean;
+}
+export const indexOf = ({ATTACHMENTS_DB: db, ATTACHMENTS_INDEX: copy}: AttachmentsEnv): Index | null => (db ? {db, copy: false} : copy ? {db: copy, copy: true} : null);
 
 /** When attachments were last read, and what they hold. */
 export interface Run {
@@ -76,6 +87,20 @@ async function attempt<T>(where: string, read: () => Promise<T>): Promise<{state
   }
 }
 
+/** How long before the copy is asked again: D1 turns a query away now and then. */
+const COPY_PAUSE = 300;
+/** The same for a search. In the copy it is tried twice, and whatever keeps it from being searched is one thing to the caller: not now. */
+async function searching<T>({copy}: Index, read: () => Promise<T>): Promise<{state: "ok"; value: T} | {state: Exclude<State, "ok">}> {
+  if (!copy) return attempt("search", read);
+  let result = await attempt("copy", read);
+  if (result.state === "failed") {
+    await new Promise(resolve => setTimeout(resolve, COPY_PAUSE));
+    result = await attempt("copy", read);
+  }
+  if (result.state === "none") console.log(JSON.stringify({event: "attachments_failed", where: "copy_not_loaded"}));
+  return result.state === "ok" ? result : {state: "failed"};
+}
+
 const META = "SELECT key, value FROM meta";
 function known(facts: Row | null): void {
   if (facts && !LAYOUTS.includes(String(facts.schema_version ?? LAYOUTS[0]))) throw new Unknown();
@@ -86,6 +111,11 @@ function loadedRun(rows: Row[]): Run {
   const run = runOf(meta);
   if (!run.readAt) throw new NotLoaded();
   return run;
+}
+
+/** Refuses the copy when it is no longer the one `run` was read from: what was read since may be of two days. */
+async function sameRun(db: Database, run: Run): Promise<void> {
+  if (loadedRun((await db.prepare(META).all()).results).readAt !== run.readAt) throw new Error("the attachments changed");
 }
 
 // ---------- R2 ----------
@@ -477,17 +507,27 @@ export interface Sought {
 }
 
 const HITS = "WITH hits AS MATERIALIZED (SELECT rowid AS at, bm25(files_fts) AS score FROM files_fts WHERE files_fts MATCH ?) "
-  + "SELECT a.opportunity_id, a.position, a.file_id, hits.score FROM hits JOIN files f ON f.rowid = hits.at "
+  + "SELECT a.opportunity_id, a.position, a.file_id, f.chars, hits.score FROM hits JOIN files f ON f.rowid = hits.at "
   + "JOIN attachments a ON a.file_id = f.file_id ORDER BY hits.score, a.opportunity_id DESC, a.position";
-const FILES_WITH = "SELECT f.file_id FROM files_fts JOIN files f ON f.rowid = files_fts.rowid WHERE files_fts MATCH ?";
-/** Texts read at a time: all of them together are 100 MB. */
+const FILES_WITH = "SELECT f.file_id, f.chars FROM files_fts JOIN files f ON f.rowid = files_fts.rowid WHERE files_fts MATCH ?";
+/** Texts read at a time, and their characters together (one longer text is read alone): all of them are 100 MB, and the Worker has little memory. */
 const TEXTS_AT_ONCE = 100;
+const CHARS_AT_ONCE = 4_000_000;
 
-/** Those of some files whose text passes; `fails`: a quicker look at it first. */
-async function filesThat(db: Database, files: string[], passes: (plain: string, text: string, file: string) => boolean, fails: (text: string, file: string) => boolean = () => false): Promise<Set<string>> {
+/** Those of some files, given with their lengths, whose text passes; `fails`: a quicker look at it first. */
+async function filesThat(db: Database, files: Map<string, number>, passes: (plain: string, text: string, file: string) => boolean, fails: (text: string, file: string) => boolean = () => false): Promise<Set<string>> {
   const kept = new Set<string>();
-  for (let i = 0; i < files.length; i += TEXTS_AT_ONCE) {
-    const some = files.slice(i, i + TEXTS_AT_ONCE);
+  const batches: string[][] = [];
+  let room = 0;
+  for (const [file, chars] of files) {
+    if (!batches.length || batches.at(-1)!.length === TEXTS_AT_ONCE || chars > room) {
+      batches.push([]);
+      room = CHARS_AT_ONCE;
+    }
+    batches.at(-1)!.push(file);
+    room -= chars;
+  }
+  for (const some of batches) {
     const {results} = await db.prepare("SELECT file_id, text FROM files WHERE file_id IN (SELECT value FROM json_each(?))").bind(JSON.stringify(some)).all();
     // The file was replaced by a new one since they were listed.
     if (results.length < some.length) throw new Error("the attachments changed");
@@ -524,7 +564,7 @@ async function matching({match, exact, without}: Sought, db: Database): Promise<
   const sure = ids(rows);
   const others = possible ? next().filter(row => !sure.has(row.file_id)) : [];
   const [suspects, withNotes] = [unwantedMaybe.length ? ids(next()) : new Set<string>(), noted ? ids(next()) : new Set<string>()];
-  const toRead = [...ids([...rows, ...others])].filter(file => !sure.has(file) || suspects.has(file) || withNotes.has(file));
+  const toRead = new Map([...rows, ...others].filter(({file_id: file}) => !sure.has(file) || suspects.has(file) || withNotes.has(file)).map(({file_id, chars}): [string, number] => [file_id, chars]));
   // Of a file the index did not find for certain, a search with one such word knows that it does not have `sure`.
   const lone = (file: string) => doubtful.length === 1 && !sure.has(file);
   const having = await filesThat(db, toRead, (plain, _, file) => doubtful.every(term => isIn(lone(file) ? {...term, finds: []} : term, plain)) && !unwanted.some(term => isDoubtful(term) && isIn(term, plain)),
@@ -532,13 +572,13 @@ async function matching({match, exact, without}: Sought, db: Database): Promise<
   const read = new Set([...having].filter(file => !sure.has(file) || withNotes.has(file)));
   // Few searches find more than the index is certain of: only then are those scored.
   const scored = !certain ? others : [...read].some(file => !sure.has(file)) ? (await db.prepare(HITS).bind(possible!).all()).results.filter(row => !sure.has(row.file_id)) : [];
-  const lacking = new Set(toRead.filter(file => !having.has(file)));
+  const lacking = new Set([...toRead.keys()].filter(file => !having.has(file)));
   return {run, rows: [...rows, ...scored].filter(row => (sure.has(row.file_id) ? !lacking.has(row.file_id) : having.has(row.file_id))), read};
 }
 
 /** Every attachment whose text matches, by opportunity, best first. */
-export async function findAttachments(db: Database, sought: Sought): Promise<Hits> {
-  const result = await attempt("search", () => matching(sought, db));
+export async function findAttachments(index: Index, sought: Sought): Promise<Hits> {
+  const result = await searching(index, () => matching(sought, index.db));
   if (result.state !== "ok") return result;
   const found = new Map<number, Row[]>();
   for (const row of result.value.rows) {
@@ -580,10 +620,15 @@ export interface Shown {
 
 /** What to show for one page of results: each one's best matches, older versions of the announcement after the rest and
  * newest first, numbered as get_grant numbers them, with the words around each match and where they are.
- * `phrases`: the part of the search in quotes, which the words shown are to have in them. `known`: files whose text, not the index, says where. */
-export async function shownMatches(db: Database, {match, exact}: Sought, phrases: string | null, page: Found[], known: Set<string>): Promise<{shown: Map<number, Shown>; words: Words} | null> {
-  if (!page.length) return {shown: new Map(), words: new Map()};
-  const result = await attempt("search", async () => {
+ * `phrases`: the part of the search in quotes, which the words shown are to have in them. `hits`: what was found; its `read` are files whose text, not the index, says where. */
+export async function shownMatches(index: Index, {match, exact}: Sought, phrases: string | null, page: Found[], {run, read: known}: Extract<Hits, {state: "ok"}>): Promise<{shown: Map<number, Shown>; words: Words} | null> {
+  const {db, copy} = index;
+  const result = await searching(index, async () => {
+    // Also with no result to show: that answer is from more than one read too.
+    if (!page.length) {
+      if (copy) await sameRun(db, run);
+      return {shown: new Map(), words: new Map()};
+    }
     const {results} = await db.prepare("SELECT * FROM attachments WHERE opportunity_id IN (SELECT value FROM json_each(?))").bind(JSON.stringify(page.map(({id}) => id))).all();
     const shown = new Map(page.map(({id, files}): [number, Shown] => {
       const listed = inOrder(results.filter(row => row.opportunity_id === id));
@@ -608,7 +653,9 @@ export async function shownMatches(db: Database, {match, exact}: Sought, phrases
     // The phrases were ones to leave out, or are in none of these.
     rows.push(...await read(match, ids.filter(id => !rows.some(row => row.file_id === id))));
     const words: Words = new Map(rows.map(row => [row.file_id as string, passage(row)]));
-    await filesThat(db, all.filter(id => known.has(id)), (plain, text, id) => Boolean(words.set(id, bestPassage(text, plain, exact))));
+    const lengths = new Map(results.map(({file_id, chars}): [string, number] => [file_id, chars]));
+    await filesThat(db, new Map(all.filter(id => known.has(id)).map(id => [id, lengths.get(id)!])), (plain, text, id) => Boolean(words.set(id, bestPassage(text, plain, exact))));
+    if (copy) await sameRun(db, run);
     return {shown, words};
   });
   return result.state === "ok" ? result.value : null;
@@ -699,25 +746,34 @@ function together(spans: {from: number; to: number; word: string}[]): Passage[] 
 
 /** Every passage with any of the words, in one opportunity's attachments; only their own texts are read. `without`: the words to
  * leave out. A passage that shows one is left out, and not the whole attachment: an announcement of 100 pages has nearly every word somewhere. */
-export async function insideAttachments(db: Database, words: Exact[], without: Exact[] | null, id: number): Promise<{state: "ok"; run: Run; inside: Inside} | {state: Exclude<State, "ok">}> {
-  const result = await attempt("search", async () => {
-    // One batch, so the list, the texts and the run are of the same file.
+export async function insideAttachments(index: Index, words: Exact[], without: Exact[] | null, id: number): Promise<{state: "ok"; run: Run; inside: Inside} | {state: Exclude<State, "ok">}> {
+  const {db, copy} = index;
+  const result = await searching(index, async () => {
     const terms = [...words, ...(without ?? [])];
     const searched = terms.filter(({sure}) => sure.length);
-    const [meta, rows, all, ...marked] = await db.batch([db.prepare(META), db.prepare("SELECT * FROM attachments WHERE opportunity_id = ?").bind(id),
-      db.prepare("SELECT file_id, text FROM files WHERE file_id IN (SELECT file_id FROM attachments WHERE opportunity_id = ?)").bind(terms.length ? id : null),
-      ...searched.map(({sure}) => db.prepare(`SELECT f.file_id, highlight(files_fts, 0, '${OPEN_MARK}', '${CLOSE_MARK}') AS marked FROM files_fts JOIN files f ON f.rowid = files_fts.rowid `
-        + "WHERE files_fts MATCH ? AND files_fts.rowid IN (SELECT rowid FROM files WHERE file_id IN (SELECT file_id FROM attachments WHERE opportunity_id = ?))").bind(sure.join(" OR "), id))]);
+    const first = [db.prepare(META), db.prepare("SELECT * FROM attachments WHERE opportunity_id = ?").bind(id),
+      db.prepare("SELECT file_id, text FROM files WHERE file_id IN (SELECT file_id FROM attachments WHERE opportunity_id = ?)").bind(terms.length ? id : null)];
+    const highlighted = searched.map(({sure}) => db.prepare(`SELECT f.file_id, highlight(files_fts, 0, '${OPEN_MARK}', '${CLOSE_MARK}') AS marked FROM files_fts JOIN files f ON f.rowid = files_fts.rowid `
+        + "WHERE files_fts MATCH ? AND files_fts.rowid IN (SELECT rowid FROM files WHERE file_id IN (SELECT file_id FROM attachments WHERE opportunity_id = ?))").bind(sure.join(" OR "), id));
+    // One batch, so the list, the texts and the run are of the same file. Each word's answer has the texts again, marked: the
+    // Worker, with little memory, takes those one at a time and then makes sure that the copy is still the same.
+    const [meta, rows, all, ...others] = await db.batch(copy ? first : [...first, ...highlighted]);
     const run = loadedRun(meta.results);
+    const spansIn = ({results}: {results: Row[]}) => new Map(results.map((row): [string, [number, number][]] => [row.file_id, marks(row.marked)]));
+    const marked = others.map(spansIn);
+    if (copy) {
+      for (const statement of highlighted) marked.push(spansIn(await statement.all()));
+      await sameRun(db, run);
+    }
     const texts = new Map<string, {text: string; spans: {from: number; to: number; word: string}[]; matches: Map<string, number>}>();
     const unwanted = new Map<string, [number, number][]>();
     for (const {file_id, text} of all.results) {
       const plain = plainText(text);
       const found = {text, spans: [] as {from: number; to: number; word: string}[], matches: new Map<string, number>()};
       terms.forEach((term, i) => {
-        const row = marked[searched.indexOf(term)]?.results.find(row => row.file_id === file_id);
+        const spans = marked[searched.indexOf(term)]?.get(file_id) ?? [];
         // What the index found, but for the reader's own words; and what only the text tells.
-        const places = apart([...(row ? marks(row.marked).filter(([from, to]) => plain[from] !== " " && plain[to - 1] !== " ") : []), ...placesOf(term, plain)]);
+        const places = apart([...spans.filter(([from, to]) => plain[from] !== " " && plain[to - 1] !== " "), ...placesOf(term, plain)]);
         if (!places.length) return;
         if (i >= words.length) unwanted.set(file_id, [...(unwanted.get(file_id) ?? []), ...places]);
         else {
