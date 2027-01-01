@@ -1,6 +1,6 @@
 # Grants.gov MCP: Testing
 
-282 regression tests run offline on every change: 133 for the hosted Worker (`deploy/grants-gov/test`) and 149 for the daily loader (`tests/test_grants_gov_loader.py`). This server is hosted only, so there is no Python package to test. [tests/README.md](tests/README.md) says what each file covers.
+552 regression tests run offline: 269 for the hosted Worker (`deploy/grants-gov/test`), 149 for the daily loader (`tests/test_grants_gov_loader.py`) and 134 for the attachments job (`tests/test_grants_gov_attachments.py`). This server is hosted only, so there is no Python package to test. [tests/README.md](tests/README.md) says what each file covers.
 
 ## What is tested
 
@@ -9,16 +9,18 @@
 - **Keywords.** Whole words with their plural or singular, a reviewed list of words for one subject, compound spellings, terms with a slash or a numeral, filler words and questions, pasted titles, symbols, and odd input, on both kinds of keyword index.
 - **Counts.** Each group of `summarize_grants` by agency or sub-agency must equal what `search_grants` finds for it.
 - **Answers that say what is missing.** Texts the file cuts off, contact fields it leaves out, filters that drop records, and an old file.
-- **Attachments.** The list and text of each opportunity's attachments, paging to the last character, search with snippets, one file attached to many opportunities, and what is said before any are loaded, when they cannot be read, and when they cannot be searched.
+- **Attachments.** The list and text of each opportunity's attachments, paging to the last character, search with snippets, several words in one opportunity, filters, exact symbols and codes, one file attached to many opportunities, and what is said before any are loaded, when they cannot be read, and when they cannot be searched.
 - **The hosted service.** Both MCP protocol versions, limits, cached answers and their midnight limit, and what happens when a database cannot be read.
 - **What the call log keeps.** Filter names, note codes and a rough count from fixed lists; a test sends marked values through every tool and checks that none reach the log.
 - **The loader.** Reading the daily file, refusing a bad one or one whose format changed in any stored field, and swapping it in whole.
+- **The attachments job.** Which files are new or changed, the text of each file type, which announcement is newest, pages followed instead of files, and going on after a failed or stopped run.
 
 ## How to run the tests
 
 ```sh
 cd deploy/grants-gov && npm ci && npm run check && npm test
 uv run --no-project --python 3.12 --with pytest pytest -q tests/test_grants_gov_loader.py   # from the repo root
+uv run --no-project --python 3.12 --with pytest --with pymupdf --with python-docx --with openpyxl --with olefile --with xlrd --with httpx pytest -q tests/test_grants_gov_attachments.py
 ```
 
 ## Known limits
@@ -28,7 +30,7 @@ uv run --no-project --python 3.12 --with pytest pytest -q tests/test_grants_gov_
 - **Education's programs under other departments.** Since March 2026 Grants.gov files some Department of Education programs under Labor and HHS codes. They are found, and counted by `summarize_grants`, under both departments, and the answer says so.
 - **Pasted titles.** 143 of 83,823 titles, none of them open, do not find their own opportunity when pasted whole. Each has a dash attached to the front of a word after a space ("Social and Economic Development Strategies -SEDS"), which is how a word is left out; the note names the word.
 - **Words, not phrases.** Every word must appear, anywhere in the opportunity, so "land grant" finds 1,558 and "land grant" in double quotes 285. Two spaced words also find more than their joined spelling ("health care" 6,456, "healthcare" 3,553).
-- **Words in attachments.** `search_attachments` needs every word in one attachment, anywhere in it, so words of an unquoted search can be far apart in a long announcement; double quotes keep them together. It covers open and forecasted opportunities, and many have no attachment with text.
+- **Words in attachments.** Without one opportunity named, `search_attachments` needs every word in one attachment, anywhere in it, so words of an unquoted search can be far apart in a long announcement; double quotes keep them together. It covers open and forecasted opportunities, and many have no attachment with text.
 - **Related words.** Only plurals and a short reviewed list find each other. "education" does not find "educational", nor "environment" "environmental"; `environment*` finds both.
 - **Shared letters.** A short name goes to the well-known agency (NEA to the National Endowment for the Arts); the answer names the other offices with those letters and their codes. `USDOT` is the Treasury's code on Grants.gov and is read as that, with a note.
 
@@ -42,10 +44,8 @@ uv run --no-project --python 3.12 --with pytest pytest -q tests/test_grants_gov_
 - An assistance listing number that does not exist gives zero without saying the number is unknown.
 - A deeply nested argument (about 40 KB) gives a server error instead of a refusal.
 - `/health` shows more operational detail than the other servers' does.
-- Limit messages give the number and do not link to the limits page.
-- Whole numbers too large to be exact are refused as "must be a whole number".
 - "USGS" and "NRCS" as keywords also find "USG" and "NRC". "CESUs", "LOIs", "APIs" and "bureaus" do not find their singular, nor do a few rare plurals ("synopses", "addenda").
-- "US" does not find "U.S.", "woman-owned" does not find "women-owned", and "on site" loses its "on" as a filler word.
+- "woman-owned" does not find "women-owned".
 - "Or" and "Not" in title case ("Rural Or Tribal") are required as words.
 - As an agency, "ARS" is an office of the State Department, "VHA" one Veterans Affairs office and "ARC" a NASA center; the answer names the office. "health" matches every agency with the word in its name.
 - As an agency, "EPA Region 5", "NOAA Sea Grant", "Department of Defense Army" and names with a letter wrong find little or nothing.
@@ -53,6 +53,68 @@ uv run --no-project --python 3.12 --with pytest pytest -q tests/test_grants_gov_
 - The loader accepts a file that is missing exactly half the forecasts, agency codes written with dots, and a renamed field on a first load, when there is no earlier data to compare with.
 
 ## History
+
+### 2026-12-31 Attachment Search: Exact Text (#700, #702)
+
+- **Page breaks:** a phrase in double quotes is found when it runs over the end of a page, also with a lone page number between its halves.
+- **The reader's own words:** page markers and notes such as "This page was read from an image" are no longer matched as words of the file.
+- **Symbols and short codes:** `C++`, `$500,000`, `.NET`, `8(a)`, `A-10`, `P30`, `24/7` and `200.414(f)` match as written. `50%` also finds "50 percent", and `1/2` the one-character fraction.
+- **Numbers and names:** `500,000` no longer matches 1,500,000, and `BIA` no longer matches "bias".
+- **One opportunity:** words split by a hyphen at the end of a line are found, and a note says which attachments have the same text as another and were searched once. The `keywords` description now says that a minus leaves out passages there, not whole attachments.
+- **Speed:** on all 1,286 stored files, searches without such terms take as long as before (6 to 46 ms). The slowest ordinary symbol search takes about 175 ms.
+- **Verification:** 17 new tests (`exact.test.ts`). Worker 269 passed, loader 149 passed, attachments job 134 passed, shared edge 86 passed.
+
+### 2026-12-30 One Attachment Reader (#676, #678, #683)
+
+The attachments job had its own copy of the file reader. It now uses the one the SAM.gov job uses, and each file is read under a time and memory limit.
+
+- **No change to the text:** on all 1,317 files listed for open and forecasted opportunities, the old and the new job gave the same text, status and reason.
+- **Verification:** the reader is held to recorded text for the tests' files (`tests/test_attachment_reader.py`, 106 tests for both servers' settings). 1 new test for the job.
+
+### 2026-12-30 One Opportunity at a Time, Shorter Parts and Filters (#671, #672, #673)
+
+- **Several words in one opportunity:** `search_attachments` takes `opportunity_id` or `opportunity_number`. Each word or quoted phrase is looked for separately, with its passages and where to read on. Words not found, and attachments without text, are named. Passage counts matched a direct count of the text in 4,302 of 4,302 cases, and all 7,573 passages returned for four words open at their place.
+- **Later parts of a long attachment** no longer repeat the whole record. The text around each part went from a median of 4,913 bytes to 933. In 674 answers the text and paging were the same as before.
+- **Filters:** attachment search takes applicant type, posted and close dates, and award ceiling, and all three search tools take `max_award_ceiling`. 115 totals and 130 note counts match a separate record-by-record count.
+- **Nothing else changed:** 3,225, 2,847 and 5,148 calls that use none of the new settings were compared with the code before. The only differences are in the refusal of an unknown setting, which lists the settings.
+- **Verification:** 29 new tests (`inside.test.ts` 13, `later-parts.test.ts` 8, `attachment-filters.test.ts` 8).
+
+### 2026-12-30 Outside Tests (#668, #669, #670, #674)
+
+Findings of three outside tests of the hosted server, and a limit change. #668 and #669 were merged late on December 29.
+
+| What was wrong | Now |
+|---|---|
+| Close-date windows left out every forecast | Forecasts are included by their estimated close date, and marked |
+| Placeholder ceilings ($1, $999,999,999) sorted first under `largest_award` and passed `min_award_ceiling` (W912HZ26S0001) | They count as not stated, and a note says how many |
+| `search_grants` refused instrument codes and years that `summarize_grants` returns | Every value it returns is accepted |
+| Attachments that could not be reached gave an answer with no results | It is an error |
+| `indirect -sharing` in opportunity 364410 set aside both files and said "indirect" was not found, though it is there four times | A minus leaves out passages, and a note says how many |
+| The count for a word depended on the other words ("the" in 364410: 210 alone, 246 with six more) | 654 either way, in `matches_by_word` |
+| A number several records share was answered for one of them in `search_attachments` | Refused, with their IDs and statuses |
+| `--word` was required; `can?cer` found 0; symbols such as those in "10%" and "C++" were dropped without a note | Read like `-word` and `can*cer`; each dropped symbol is named |
+
+- **Limits:** some calls have a lower limit of their own, and limit messages point to the limits page instead of quoting a number.
+- **Checked on a full data file (#674):** 5,432 calls and 364 over HTTP are identical, except 125 with one opportunity named, which differ only as described. An opportunity fits a filter exactly when `search_grants` finds it with that filter, in 6,136 of 6,136 cases.
+- **Verification:** 38 new tests (`round4b.test.ts` 14, `round5.test.ts` 12, `round6.test.ts` 8, `origin.test.ts` 4). Worker 252 passed.
+
+### 2026-12-29 Bug-Hunt Rounds 3 and 4 (#663 to #667)
+
+- **Keywords:** "I'm", "don't", "help me find" and the words in "grant number X" or "NOFO X" are no longer required. Form 424, Standard Form 424, SF 424, SF-424 and SF424 find the same, as do "letter of intent" and "letters of intent", "cost share" and "cost sharing", US and U.S., and health IT and health information technology. "Attachment B" and "Section 106" keep their letter or number. Single quotes make a phrase, with a note.
+- **Answers:** a search by applicant type says how many more opportunities list only "Others" or are Unrestricted. When nothing matched, the note says whether the keywords, the statuses or the other filters are the cause. An open opportunity whose own NIH or NSF page has expired, was archived or was replaced says so. "No attachments" is no longer said for an opportunity that changed after its attachments were last read.
+- **Versions:** the newest announcement comes first and older ones are marked. A file is ranked only when its text shows that it is a version of the same announcement, and not when its dates and amendment numbers disagree.
+- **Attachment text:** struck-out wording is left out, and the text says so. Word tables, text boxes and footnotes, blank Excel cells and NIH due-date tables keep their place. Pages read from an image are labeled, and pages whose letters are coded are read from the image.
+- **The job:** one bad file, page or opportunity no longer stops a run, and a listing that suddenly comes back empty is confirmed by a later run first.
+- **Checked:** all 10,455 real titles that found their own opportunity before still do. A replay on all listed files was stopped once and resumed, and a second run had nothing to do.
+- **Verification:** 126 new tests: 52 for the Worker, 73 for the attachments job and 1 release guard.
+
+### 2026-12-29 The Attachments Job (#661, #662)
+
+The scheduled job behind the attachment text. It lists the attachments of open and forecasted opportunities, reads only new and changed files, at most one request a second, and replaces the served file only when the new one is complete.
+
+- **Pages instead of files:** NIH Guide and NSF pages are followed within each site's robots.txt. 24 open opportunities had only a link to their NIH Guide page. A page that cannot be read stays a link.
+- **Checked:** 21 real opportunities, and the saved listing of all 1,355 open and forecasted ones (1,308 files), with no failures.
+- **Verification:** 61 new tests, 60 for the job and 1 for the health check.
 
 ### 2026-12-29 Attachment Text and Search
 
