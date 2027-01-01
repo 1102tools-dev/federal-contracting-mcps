@@ -439,6 +439,24 @@ test("across notices: each result is a notice as search_opportunities gives it, 
   says(found, "Only the text of attachments is searched here");
 });
 
+test("across notices: a notice whose deadline is before its posted date is left out by default unless the year looks mistyped", async () => {
+  const db = notices(), index = origin();
+  // B was posted 2026-12-28, after its deadline.
+  const due = (id: string, day: string) => {
+    for (const {sqlite} of [db, index])
+      sqlite.prepare("UPDATE opportunities SET response_deadline = ?, response_deadline_utc = ? WHERE notice_id = ?").run(`${day}T14:00:00-05:00`, `${day}T19:00:00Z`, id);
+  };
+  due(A, "2027-01-15"); due(B, "2026-12-20"); due(E, "2027-01-15");
+  const ask = async (args: object) => shown(await searchAttachments(db, {keywords: "insurance", ...args} as any, NOW, undefined, undefined, undefined, index as any));
+  assert.deepEqual(await ask({}), [A, E]);
+  assert.deepEqual(await ask({deadline_to: "2027-01-31"}), [A, E]);
+  assert.deepEqual(await ask({include_past_deadlines: true}), [B, A, E]);
+  // A year on, January 12 is still ahead: the year is likely mistyped.
+  due(B, "2026-01-12");
+  assert.deepEqual((await ask({})).sort(), [A, B, E].sort());
+  assert.deepEqual(await ask({deadline_to: "2027-01-31"}), [A, E]);
+});
+
 test("across notices: the filters, and what clients send for one left alone", async () => {
   assert.deepEqual(shown(await across({keywords: "drone", naics_codes: ["112"]})), [N2]);
   assert.deepEqual(shown(await across({keywords: "insurance", posted_from: "2026-12-15"})), [B, A]);

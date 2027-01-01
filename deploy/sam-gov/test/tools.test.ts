@@ -7,7 +7,7 @@ import {DatabaseSync} from "node:sqlite";
 import {test} from "node:test";
 import worker, {failureCategory, handleMessage, loadStamp} from "../src/index.ts";
 import {TURNED_AWAY_HEADER} from "../../shared/edge.ts";
-import {agencyPredicate, ftsQuery, getDataStatus, getOpportunity, searchOpportunities, summarizeOpportunities, TOOLS, ToolError, HANDLERS} from "../src/tools.ts";
+import {agencyPredicate, ftsQuery, getDataStatus, getOpportunity, oneYearBefore, searchOpportunities, summarizeOpportunities, TOOLS, ToolError, HANDLERS} from "../src/tools.ts";
 
 const NOW = new Date("2026-09-27T12:00:00Z");
 const schema = readFileSync(new URL("../schema.sql", import.meta.url), "utf8");
@@ -2329,15 +2329,46 @@ test("Opus audit: blank-NAICS bucket keeps archived no-response count, all-skipp
   assert.equal(sumArchived.total_matches, 1, "summarize_opportunities(include_archived=true) must include active rows whose archive_date just passed");
 });
 
-test("an open solicitation whose deadline is a typo before its posting date stays in default search", async () => {
-  // Seen 2026-12-19: 36C26127Q0112_2 posted 2026-12-18 with a deadline of 2026-01-12 (a year off).
-  const typo = database(true, [notice(21, {title: "Typo deadline", posted_at: "2026-09-25 09:00:00", posted_date: "2026-09-25",
-    response_deadline: "2025-10-10T14:00:00-04:00", response_deadline_utc: "2025-10-10T18:00:00Z"})]);
-  const result = await searchOpportunities(typo, {}, NOW);
-  assert.deepEqual(ids(result), [21]);
-  // A real past deadline (after posting) is still hidden.
+test("a notice whose deadline is before its posting date is left out by default", async () => {
+  // Usually a cancellation or update posted after closing.
+  const closed = database(true, [notice(21, {title: "Closed", posted_at: "2026-09-25 09:00:00", posted_date: "2026-09-25",
+    response_deadline: "2026-09-10T14:00:00-04:00", response_deadline_utc: "2026-09-10T18:00:00Z"})]);
+  assert.deepEqual(ids(await searchOpportunities(closed, {}, NOW)), []);
+  assert.deepEqual(ids(await searchOpportunities(closed, {include_past_deadlines: true}, NOW)), [21]);
+  // So is one whose deadline passed after posting, even when a year later would still be ahead.
   const past = database(true, [notice(22, {response_deadline: "2026-09-20T14:00:00-04:00", response_deadline_utc: "2026-09-20T18:00:00Z"})]);
   assert.deepEqual(ids(await searchOpportunities(past, {}, NOW)), []);
+});
+
+test("an open notice whose deadline year is typed one too early stays in default search, after the real deadlines", async () => {
+  // Seen 2026-12-19: 36C26127Q0112_2 posted 2026-12-18 with a deadline of 2026-01-12 (a year off).
+  const at = (n: number, posted: string, deadline: string | null) => notice(n, {posted_at: `${posted} 09:00:00`, posted_date: posted,
+    response_deadline: deadline, response_deadline_utc: deadline});
+  const db = database(true, [
+    at(31, "2026-09-25", "2025-10-10T18:00:00Z"), // a year on is October 10, 2026
+    at(32, "2026-09-26", "2025-09-20T18:00:00Z"), // a year on is past too
+    at(33, "2025-09-20", "2025-09-28T18:00:00Z"), // after its posted date: simply closed
+    at(34, "2026-09-25", "2025-09-27T12:00:00Z"), // a year on is now
+    at(35, "2026-09-25", "2025-09-27T11:59:59Z"),
+    at(36, "2026-09-20", "2026-12-01T18:00:00Z"),
+    at(37, "2026-09-26", null),
+    at(38, "2026-09-25", "2026-09-10T18:00:00Z"), // posted after closing, a year on is a year away
+    at(39, "2026-07-20", "2025-10-10T18:00:00Z"), // posted more than 60 days ago
+    at(40, "2026-07-29", "2025-11-26T12:00:00Z"), // both limits exactly
+    at(41, "2026-07-29", "2025-11-26T12:00:01Z"),
+  ]);
+  // The one real deadline comes first; the mistyped ones follow with the undated, newest first.
+  assert.deepEqual(ids(await searchOpportunities(db, {}, NOW)), [36, 37, 31, 34, 40]);
+  assert.deepEqual(ids(await searchOpportunities(db, {deadline_to: "2026-12-31"}, NOW)), [36]);
+  assert.equal((await searchOpportunities(db, {include_past_deadlines: true}, NOW) as any).total_matches, 11);
+});
+
+test("one year before now: the same moment, and the start of March 1 on a leap day", () => {
+  const before = (at: string) => oneYearBefore(new Date(at)).toISOString();
+  assert.equal(before("2026-12-31T15:30:00.000Z"), "2025-12-31T15:30:00.000Z");
+  assert.equal(before("2028-02-29T15:30:00.000Z"), "2027-03-01T00:00:00.000Z");
+  assert.equal(before("2028-03-01T15:30:00.000Z"), "2027-03-01T15:30:00.000Z");
+  assert.equal(before("2029-02-28T15:30:00.000Z"), "2028-02-28T15:30:00.000Z");
 });
 
 test("versions posted in the same second are flagged instead of one being called newer", async () => {
