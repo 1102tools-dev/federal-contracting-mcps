@@ -160,8 +160,8 @@ class Setup:
             with job.only_run(self.folder):
                 return job.sync(args, self.folder, self.served, web, lambda: job.Folder(self.r2), lambda: self.now)
 
-    def check(self) -> int:
-        return job.check(None, self.folder, self.served, lambda: job.Folder(self.r2), lambda: self.now)
+    def check(self, d1=None) -> int:
+        return job.check(None, self.folder, self.served, lambda: job.Folder(self.r2), lambda: self.now, (lambda: d1) if d1 else None)
 
     def state(self, statement: str, *values) -> list[tuple]:
         with sqlite3.connect(self.folder / "state.sqlite") as db:
@@ -1387,18 +1387,417 @@ def test_the_check_opens_bundles_and_waits_for_no_run(setup) -> None:
     assert setup.check() == 0  # the file of the version before: the next run builds a new one
 
 
+# --- The D1 copy ------------------------------------------------------------------
+
+
+class FakeD1:
+    """The D1 HTTP API over SQLite, as tests/test_grants_gov_loader.py has it, with D1's foreign keys on and its limit on a row."""
+
+    def __init__(self):
+        self.db = sqlite3.connect(":memory:", isolation_level=None)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA foreign_keys = ON")
+        self.requests: list[list[dict]] = []
+        self.fail_at = None  # the request that gets no answer
+        self.commit_first = False  # ... although it was carried out
+        self.seen: list[bool] = []  # after each request, whether the Worker would search
+
+    def post(self, body: bytes) -> dict:
+        batch = json.loads(body)["batch"]
+        self.requests.append(batch)
+        lost = self.fail_at is not None and len(self.requests) >= self.fail_at
+        if lost and not self.commit_first:
+            raise job.loader.D1Error("no answer")
+        results = []
+        self.db.execute("BEGIN")
+        try:
+            for statement in batch:
+                assert len(statement["sql"].encode()) <= 100_000 and len(statement["params"]) <= 100
+                assert all(isinstance(p, str) and len(p.encode()) <= 2_000_000 for p in statement["params"])
+                before = self.db.total_changes
+                found = [dict(row) for row in self.db.execute(statement["sql"], statement["params"])]
+                results.append({"results": found, "meta": {"rows_written": self.db.total_changes - before}})
+        except sqlite3.Error as error:
+            self.db.execute("ROLLBACK")
+            return {"success": False, "errors": [str(error)]}
+        self.db.execute("COMMIT")
+        self.seen.append(self.searchable())
+        if lost:
+            raise job.loader.D1Error("no answer")
+        return {"success": True, "result": results}
+
+    def searchable(self) -> bool:
+        try:
+            return self.db.execute("SELECT count(*) FROM meta WHERE key = 'last_run_at'").fetchone()[0] == 1
+        except sqlite3.OperationalError:
+            return False
+
+    def client(self):
+        return job.loader.D1(post=self.post)
+
+    def texts_sent(self, since: int = 0) -> list[str]:
+        return [statement["params"][0] for batch in self.requests[since:] for statement in batch if statement["sql"] == job.PUT_FILE]
+
+    def rows_sent(self, since: int = 0) -> list[int]:
+        return sorted({row[0] for batch in self.requests[since:] for statement in batch if statement["sql"] == job.PUT_ROWS for row in json.loads(statement["params"][0])})
+
+    def load(self, setup, **how) -> str:
+        return job.sync_copy(setup.served, self.client(), **how)
+
+
+LOOKED_FOR = ("hatchery", '"hatchery plan"', "text OR more", "plan NOT seven", "applicants")
+
+
+def held(db: sqlite3.Connection) -> dict:
+    """Every row the Worker reads, and what the index answers: texts, scores and the words around a match."""
+    out = {table: sorted(map(repr, (tuple(row) for row in db.execute(f"SELECT {columns} FROM {table}"))))
+           for table, columns in (("files", "file_id, chars, text"), ("attachments", ", ".join(job.COLUMNS)), ("meta", "key, value"))}
+    for words in LOOKED_FOR:
+        out[words] = sorted((row[0], round(row[1], 9), row[2], row[3]) for row in db.execute(
+            "SELECT f.file_id, bm25(files_fts), snippet(files_fts, 0, '[', ']', '...', 8), highlight(files_fts, 0, '[', ']') "
+            "FROM files_fts JOIN files f ON f.rowid = files_fts.rowid WHERE files_fts MATCH ?", (words,)))
+    out["indexed"] = db.execute("SELECT count(*) FROM files_fts_docsize").fetchone()[0]
+    return out
+
+
+def same(d1: FakeD1, setup) -> None:
+    with sqlite3.connect(f"{setup.served.as_uri()}?mode=ro", uri=True) as served:
+        assert held(d1.db) == held(served)
+    d1.db.execute("INSERT INTO files_fts (files_fts, rank) VALUES ('integrity-check', 1)")  # raises when index and texts differ
+
+
+@pytest.fixture
+def filled(setup):
+    """Eight opportunities with a file each, one of them with two, and a D1 copy that matches."""
+    for number in range(1, 9):
+        setup.grant(number)
+        setup.site.add(number, number, f"{number}.txt", f"Plan {number}. {WORDS} {'seven' * (number == 7)}".encode())
+    setup.site.add(1, 11, "logo.png", b"\x89PNG")
+    assert setup.run() == 0
+    d1 = FakeD1()
+    assert d1.load(setup, first=True) == "2026-12-29T11:00:00Z"
+    return setup, d1
+
+
+def next_day(setup) -> None:
+    """One text new, one changed, one gone with its opportunity, and one attachment only renamed."""
+    setup.next_day()
+    setup.grant(9)
+    setup.site.add(9, 9, "9.txt", b"A new hatchery text")
+    setup.site.files[2] = (b"More text instead", setup.site.files[2][1] | {"fileLobSize": 17, "lastUpdatedDate": "Dec 29, 2026 10:00:00 AM EST"})
+    setup.grant(2, last_updated="2026-12-30")
+    setup.grant(3, archive_date="2026-12-01")
+    setup.site.files[4][1]["fileDescription"] = "Renamed"
+    setup.grant(4, last_updated="2026-12-30")
+    assert setup.run() == 0
+
+
+def test_the_schema_is_the_servers_and_the_id_is_the_workers() -> None:
+    folder = ROOT / "deploy" / "grants-gov"
+    assert job.statements_of((folder / "attachments-schema.sql").read_text()) == job.statements_of(job.SERVED_SCHEMA + job.SYNC_TABLES)
+    config = (folder / "wrangler.jsonc").read_text()
+    assert len(re.findall(r'"binding": "ATTACHMENTS_INDEX",\s*"database_name": "grants-gov-attachments",\s*"database_id": "' + job.D1_ID + '"', config)) == 2
+
+
+def test_the_first_load_gives_the_same_rows_and_search_answers(filled) -> None:
+    setup, d1 = filled
+    same(d1, setup)
+    client = d1.client()
+    assert job.sync_copy(setup.served, client) == "2026-12-29T11:00:00Z" and client.written == 0  # nothing changed: nothing written
+    assert job.copy_state(client) == "ok"
+
+
+def test_only_what_changed_is_written_and_the_index_stays_in_step(filled, capsys) -> None:
+    setup, d1 = filled
+    next_day(setup)
+    before, asked = len(d1.requests), len(d1.seen)
+    assert d1.load(setup) == "2026-12-30T11:00:00Z"
+    ids = {row[0]: row[1] for row in setup.read("SELECT opportunity_id, file_id FROM attachments WHERE file_id IS NOT NULL")}
+    assert sorted(d1.texts_sent(before)) == sorted([ids[2], ids[9]]) and d1.rows_sent(before) == [2, 4, 9]
+    assert "2 texts to add, 0 to change, 2 to remove" in capsys.readouterr().out  # another file is another text
+    assert all(d1.seen[asked:])  # one transaction: searched all the while
+    same(d1, setup)
+    assert not d1.db.execute("SELECT 1 FROM attachments WHERE opportunity_id = 3").fetchone()
+
+
+def test_the_same_file_read_otherwise_keeps_its_row_and_changes_the_index(filled) -> None:
+    """A newer reader's text of unchanged bytes: the attachments name it all the while."""
+    setup, d1 = filled
+    with sqlite3.connect(setup.folder / "state.sqlite") as state:
+        file_id = state.execute("SELECT file_id FROM attachments WHERE opportunity_id = 7").fetchone()[0]
+        text = "Another reading, without the word"
+        state.execute("UPDATE files SET text_gz = ?, chars = ? WHERE file_id = ?", (gzip.compress(text.encode()), len(text), file_id))
+        state.execute("UPDATE attachments SET chars = ? WHERE file_id = ?", (len(text), file_id))
+    rowid = d1.db.execute("SELECT rowid FROM files WHERE file_id = ?", (file_id,)).fetchone()[0]
+    setup.next_day()
+    setup.grant(8, last_updated="2026-12-30")
+    assert setup.run() == 0
+    before = len(d1.requests)
+    d1.load(setup)
+    assert d1.texts_sent(before) == [file_id] and d1.db.execute("SELECT rowid FROM files WHERE file_id = ?", (file_id,)).fetchone()[0] == rowid
+    same(d1, setup)
+    assert not d1.db.execute("SELECT 1 FROM files_fts WHERE files_fts MATCH 'seven'").fetchone()
+
+
+@pytest.mark.parametrize("commit_first", [False, True])
+def test_a_first_load_that_is_cut_off_is_not_searched_and_goes_on(filled, monkeypatch, commit_first) -> None:
+    setup, _ = filled
+    monkeypatch.setattr(job, "D1_STATEMENTS", 8)  # two texts
+    fake = FakeD1()
+    fake.commit_first = commit_first
+    with pytest.raises(job.Refused, match="--d1-load"):
+        fake.load(setup)  # an empty database is filled only when asked to
+    assert not fake.db.execute("SELECT 1 FROM sqlite_master").fetchone()
+    fake.fail_at = len(fake.requests) + 7
+    with pytest.raises(job.loader.D1Error):
+        fake.load(setup, first=True)
+    there = {row[0] for row in fake.db.execute("SELECT file_id FROM file_sync")}
+    assert 0 < len(there) < 8 and not any(fake.seen)
+    fake.fail_at = None
+    with pytest.raises(job.Refused, match="--d1-load"):
+        fake.load(setup)
+    before = len(fake.requests)
+    fake.load(setup, first=True)
+    assert set(fake.texts_sent(before)) == {row[0] for row in setup.read("SELECT file_id FROM files")} - there
+    same(fake, setup)
+
+
+@pytest.mark.parametrize("commit_first", [False, True])
+@pytest.mark.parametrize("request_number", range(1, 13))
+def test_a_days_changes_that_are_cut_off_are_finished_by_the_next_run(filled, monkeypatch, request_number, commit_first) -> None:
+    setup, d1 = filled
+    next_day(setup)
+    monkeypatch.setattr(job, "D1_STATEMENTS", 1)  # every step a transaction of its own
+    d1.fail_at, d1.commit_first, since = len(d1.requests) + request_number, commit_first, len(d1.seen)
+    with pytest.raises(job.loader.D1Error):
+        d1.load(setup)
+    texts = {row[0] for row in d1.db.execute("SELECT file_id FROM files")}
+    if d1.searchable():  # then it is wholly the day before's or wholly today's
+        with sqlite3.connect(setup.served) as served:
+            assert d1.db.execute("SELECT value FROM meta WHERE key = 'last_run_at'").fetchone()[0].startswith("2026-12-29") or texts == {
+                row[0] for row in served.execute("SELECT file_id FROM files")}
+    d1.fail_at = None
+    d1.load(setup)
+    same(d1, setup)
+    assert since < len(d1.seen)
+
+
+def test_a_sync_of_several_transactions_is_not_searched_until_the_last(filled, monkeypatch) -> None:
+    setup, d1 = filled
+    next_day(setup)
+    monkeypatch.setattr(job, "D1_STATEMENTS", 1)
+    d1.seen.clear()
+    d1.load(setup)
+    changes = [seen for seen, batch in zip(d1.seen, d1.requests[-len(d1.seen):]) if not batch[0]["sql"].startswith("SELECT") and batch[0]["sql"] != "ANALYZE"]
+    assert len(changes) >= 5 and changes == [False] * (len(changes) - 1) + [True]
+
+
+def test_a_request_sent_twice_gives_the_same_rows(filled) -> None:
+    setup, d1 = filled
+    next_day(setup)
+    client = d1.client()
+    client.post = lambda body: (d1.post(body), d1.post(body))[1]
+    job.sync_copy(setup.served, client)
+    same(d1, setup)
+
+
+def test_a_large_change_is_refused_with_nothing_written(filled, monkeypatch) -> None:
+    setup, d1 = filled
+    next_day(setup)
+    client, before = d1.client(), held(d1.db)
+    monkeypatch.setattr(job, "D1_MAX_FILES", 3)
+    for first in (False, True):  # --d1-load lifts no ceiling on a finished copy
+        with pytest.raises(job.Refused, match="4 texts would change.*--allow-large"):
+            job.sync_copy(setup.served, client, first=first)
+    monkeypatch.setattr(job, "D1_MAX_FILES", 300)
+    monkeypatch.setattr(job, "D1_MAX_ROWS", 10)
+    with pytest.raises(job.Refused, match="rows would be written"):
+        job.sync_copy(setup.served, client)
+    assert client.written == 0 and held(d1.db) == before and d1.searchable()
+    job.sync_copy(setup.served, client, large=True)
+    same(d1, setup)
+
+
+def test_a_run_that_writes_more_than_it_planned_is_stopped(filled, monkeypatch) -> None:
+    setup, d1 = filled
+    next_day(setup)
+    monkeypatch.setattr(job, "D1_STATEMENTS", 1)
+    client = d1.client()
+    real = client.post
+
+    def costly(body):
+        answer = real(body)
+        for result in answer["result"]:
+            result["meta"]["rows_written"] *= 100_000
+        return answer
+
+    client.post = costly
+    with pytest.raises(job.Refused, match="stopped"):
+        job.sync_copy(setup.served, client)
+    assert not d1.searchable()
+    d1.load(setup)
+    same(d1, setup)
+
+
+def test_a_text_too_large_for_d1_is_refused_before_anything_is_written(filled, monkeypatch) -> None:
+    setup, d1 = filled
+    next_day(setup)
+    monkeypatch.setattr(job.loader, "VALUE_BYTES", 18)
+    client = d1.client()
+    with pytest.raises(job.Refused, match="too large for D1"):
+        job.sync_copy(setup.served, client)
+    assert client.written == 0
+
+
+def test_long_texts_go_up_in_batches_by_size(filled, monkeypatch) -> None:
+    setup, _ = filled
+    monkeypatch.setattr(job.loader, "BATCH_BYTES", 2_000)
+    fake = FakeD1()
+    fake.load(setup, first=True)
+    sizes = [sum(len(s["params"][2]) for s in batch if s["sql"] == job.PUT_FILE) for batch in fake.requests]
+    assert max(sizes) <= 2_000 and sum(size > 0 for size in sizes) >= 4
+    same(fake, setup)
+
+
+@pytest.mark.parametrize("damage, said", [
+    (["DELETE FROM attachments WHERE opportunity_id = 5"], "1 opportunities' attachments missing"),
+    (["UPDATE attachments SET description = 'x' WHERE opportunity_id = 5"], "1 opportunities' attachments different"),
+    (["INSERT INTO attachments (opportunity_id, position, attachment_id, source, name, status) VALUES (77, 0, '1', 'grants_gov', 'n', 'skipped')"], "1 opportunities' attachments extra"),
+    (["INSERT INTO files VALUES ('zz', 1, 'z')"], "1 texts extra"),
+    (["UPDATE files SET text = text || 'x' WHERE rowid = 1"], "1 texts different"),
+    (["UPDATE files SET chars = 1 WHERE rowid = 1"], "1 texts different"),
+    (["UPDATE attachments SET file_id = NULL", "DELETE FROM files WHERE rowid = 1"], "1 texts missing"),
+    (["UPDATE file_sync SET hash = 'x' WHERE file_id = (SELECT min(file_id) FROM files)"], "1 texts by hash different"),
+    (["INSERT INTO files_fts (files_fts, rowid, text) SELECT 'delete', rowid, text FROM files WHERE rowid = 1"], "7 texts in the search index, the served file 8"),
+    (["INSERT INTO files_fts (files_fts, rowid, text) SELECT 'delete', rowid, text FROM files WHERE rowid = 1",
+      "INSERT INTO files_fts (rowid, text) VALUES (1, 'other words')"], "a search for applicants finds 7 texts, in the served file 8"),
+    (["INSERT INTO files_fts (files_fts, rowid, text) SELECT 'delete', rowid, text FROM files WHERE rowid = 1",
+      "INSERT INTO files_fts (rowid, text) SELECT rowid, text || ' applicants' FROM files WHERE rowid = 1"], "a search for applicants ranks its texts otherwise"),
+    (["UPDATE meta SET value = '2026-12-28T11:00:00Z' WHERE key = 'last_run_at'"], "meta: 1 rows differ"),
+    (["DELETE FROM meta WHERE key = 'last_run_at'"], "meta: 1 rows differ"),
+    (["DELETE FROM meta"], "no finished load"),
+    (["ALTER TABLE attachments ADD COLUMN later TEXT"], "laid out by another release"),
+    (["DROP TABLE attachments", "DROP TABLE files_fts", "DROP TABLE files", "DROP TABLE meta", "DROP TABLE file_sync", "DROP TABLE opportunity_sync"], "no finished load"),
+])
+def test_the_check_finds_each_kind_of_difference_and_writes_nothing(filled, capsys, damage, said) -> None:
+    setup, d1 = filled
+    client = d1.client()
+    assert setup.check(client) == 0
+    assert "D1 matches: read 2026-12-29T11:00:00Z, 8 texts, 9 attachments of 8 opportunities" in capsys.readouterr().out
+    for statement in damage:
+        d1.db.execute(statement)
+    assert setup.check(client) == 1
+    assert "DIFFERS: D1: " in (out := capsys.readouterr().out) and said in out and "D1 matches" not in out
+    assert client.written == 0
+    assert setup.check() == 0  # the other copies are as they were
+
+
+def test_the_check_fails_when_d1_does_not_answer(filled, capsys) -> None:
+    setup, d1 = filled
+    d1.fail_at = len(d1.requests) + 1
+    assert setup.check(d1.client()) == 1 and "DIFFERS: D1: no answer" in capsys.readouterr().out
+
+
+def test_another_releases_layout_or_a_wrong_copy_is_filled_again_only_when_asked(filled) -> None:
+    setup, d1 = filled
+    d1.db.execute("ALTER TABLE attachments ADD COLUMN later TEXT")
+    client = d1.client()
+    with pytest.raises(job.Refused, match="another release.*--d1-load"):
+        job.sync_copy(setup.served, client)
+    assert client.written == 0
+    d1.load(setup, first=True)
+    same(d1, setup)
+    d1.db.execute("UPDATE files SET text = 'wrong' WHERE rowid = 2")  # its hash says it is right
+    with pytest.raises(job.loader.D1Error, match="1 texts different"):
+        d1.load(setup)
+    d1.load(setup, first=True, again=True)
+    same(d1, setup)
+
+
+def main(setup, monkeypatch, d1: FakeD1, *options: str) -> int:
+    """The script as its units run it, with Grants.gov, the bucket and D1 made up."""
+    client, now, sync, check, cloud = httpx.Client, lambda: setup.now, job.sync, job.check, d1.client()
+    monkeypatch.setattr(job.httpx, "Client", lambda **how: client(transport=httpx.MockTransport(setup.site), **how))
+    monkeypatch.setattr(job, "Web", functools.partial(job.Web, sleep=setup.slept.append, clock=lambda: 0.0, now=now))
+    monkeypatch.setattr(job, "sync", lambda *args: sync(*args, now))
+    monkeypatch.setattr(job, "check", lambda *args, **how: check(*args, now, **how))
+    monkeypatch.setattr(job.loader, "D1", lambda database: cloud if database == job.D1_ID else None)
+    monkeypatch.setattr(job.signal, "signal", lambda *_: None)
+    setup.site.asked.clear()
+    try:
+        return job.main(["--db", str(setup.db), "--r2-dir", str(setup.r2), *options])
+    finally:
+        monkeypatch.undo()
+
+
+def test_d1_failing_leaves_the_file_and_the_bundles_and_the_next_run_catches_up(filled, monkeypatch, capsys) -> None:
+    setup, d1 = filled
+    status = setup.folder / "d1-status.json"
+    assert main(setup, monkeypatch, d1, "--d1") == 0  # nothing to list: D1 is compared all the same
+    assert json.loads(status.read_text())["last_run_at"] == "2026-12-29T11:00:00Z"
+    setup.next_day()
+    setup.grant(9)
+    setup.site.add(9, 9, "9.txt", b"A new hatchery text")
+    d1.fail_at = len(d1.requests) + 1
+    assert main(setup, monkeypatch, d1, "--d1") == job.EXIT_D1
+    assert "D1 FAILED, the live database is not affected: D1Error: no answer" in capsys.readouterr().out
+    assert setup.status()["ok"] and setup.rows(9) and setup.bundle(9)["attachments"][0]["text"] == "A new hatchery text"
+    assert json.loads((setup.r2 / "_status.json").read_text())["last_run_at"] == "2026-12-30T11:00:00Z"
+    note = json.loads(status.read_text())
+    assert (note["ok"], note["last_run_at"]) == (False, "2026-12-29T11:00:00Z") and "no answer" in note["why"]
+    assert setup.check() == 0
+    d1.fail_at = None
+    setup.now += dt.timedelta(hours=6)
+    assert main(setup, monkeypatch, d1, "--d1") == 0 and not setup.site.asked  # the second run of the day lists nothing and brings D1 up to date
+    assert json.loads(status.read_text())["last_run_at"] == "2026-12-30T11:00:00Z"
+    same(d1, setup)
+    assert main(setup, monkeypatch, d1, "--check", "--d1") == 0
+
+
+def test_a_run_that_fails_says_so_and_still_brings_d1_to_the_file_that_is_served(filled, monkeypatch) -> None:
+    setup, d1 = filled
+    setup.next_day()
+    setup.grant(1, last_updated="2026-12-30")
+    setup.site.broken["fetchOpportunity"] = 429
+    d1.db.execute("DELETE FROM meta WHERE key = 'last_run_at'")
+    assert main(setup, monkeypatch, d1, "--d1") == job.EXIT_UNHEALTHY
+    assert d1.searchable()
+    same(d1, setup)
+
+
+def test_without_the_option_or_the_credentials(filled, monkeypatch, capsys) -> None:
+    setup, d1 = filled
+    asked = len(d1.requests)
+    assert main(setup, monkeypatch, d1) == 0 and main(setup, monkeypatch, d1, "--dry-run", "--d1") == 0
+    assert len(d1.requests) == asked and not (setup.folder / "d1-status.json").exists()
+    monkeypatch.delenv("CLOUDFLARE_D1_TOKEN", raising=False)
+    monkeypatch.delenv("CLOUDFLARE_ACCOUNT_ID", raising=False)
+    assert job.d1_step(setup.served, setup.folder, lambda: job.loader.D1(job.D1_ID)) == job.EXIT_D1
+    assert "CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_D1_TOKEN are not set" in capsys.readouterr().out
+
+
+def test_the_first_load_by_itself_lists_nothing(filled, monkeypatch) -> None:
+    setup, _ = filled
+    fake = FakeD1()
+    assert main(setup, monkeypatch, fake, "--d1") == job.EXIT_D1 and not fake.searchable()
+    assert main(setup, monkeypatch, fake, "--d1-load") == 0 and not setup.site.asked
+    same(fake, setup)
+    assert json.loads((setup.folder / "d1-status.json").read_text())["ok"]
+
+
 # --- On the server ----------------------------------------------------------------
 
 
 def test_the_units_and_the_updater_agree_on_the_paths() -> None:
     origin = ROOT / "deploy" / "origin"
     unit = (origin / "grants-gov-attachments-sync.service").read_text()
-    assert "/opt/mcp-origin/sync/grants-gov-attachments-sync.py --db /var/lib/grants-gov-copy/db/grants-gov.sqlite" in unit
+    assert "/opt/mcp-origin/sync/grants-gov-attachments-sync.py --db /var/lib/grants-gov-copy/db/grants-gov.sqlite --credentials %d/cloudflare --d1\n" in unit
     check = (origin / "grants-gov-attachments-copy-check.service").read_text()
-    assert "/opt/mcp-origin/sync/grants-gov-attachments-sync.py --check --db /var/lib/grants-gov-copy/db/grants-gov.sqlite" in check
-    for one in (unit, check):  # it opens other people's files: only its own folders, and one credential
+    assert "/opt/mcp-origin/sync/grants-gov-attachments-sync.py --check --db /var/lib/grants-gov-copy/db/grants-gov.sqlite --credentials %d/cloudflare --d1\n" in check
+    for one in (unit, check):  # it opens other people's files: only its own folders, and Cloudflare's credentials
         for line in ("ProtectSystem=strict", "ProtectHome=true", "NoNewPrivileges=true", "CapabilityBoundingSet=", "OnFailure=origin-copy-check.service",
-                     "TemporaryFileSystem=/var/lib:ro /mnt:ro /srv:ro /opt:ro", "LoadCredential=cloudflare:/var/lib/sam-attachments/.env"):
+                     "TemporaryFileSystem=/var/lib:ro /mnt:ro /srv:ro /opt:ro", "LoadCredential=cloudflare:/var/lib/sam-attachments/.env",
+                     "EnvironmentFile=-/etc/sam-history/d1.env"):
             assert f"\n{line}\n" in one
         assert "--credentials %d/cloudflare" in one and "-/run/docker.sock" in one and "ReadWritePaths" not in one
     assert "\nBindPaths=/var/lib/grants-gov-copy/attachments /var/lib/grants-gov-copy/db\n" in unit and "\nBindPaths=" not in check

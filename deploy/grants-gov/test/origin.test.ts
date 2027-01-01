@@ -30,7 +30,7 @@ const post = (body: unknown, headers: Record<string, string> = {}) => new Reques
   headers: {"Content-Type": "application/json", Accept: "application/json, text/event-stream", "CF-Connecting-IP": "198.51.100.7", ...headers}, body: JSON.stringify(body)});
 const call = (name: string, args: Record<string, unknown> = {}) => post({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name, arguments: args}});
 const UNAVAILABLE = (name: string) => `Error executing tool ${name}: Grants.gov data is temporarily unavailable. Try again shortly.`;
-/** Attachment search is the origin server's alone, so it is refused without trying to read D1. */
+/** With no copy of the attachments to search, it is refused without trying to read D1. */
 const SEARCH_UNAVAILABLE = "Error executing tool search_attachments: Attachment search is unavailable right now. Try again shortly. search_grants still works, and get_grant still opens an opportunity's attachments.";
 
 /** Runs with fetch replaced and the log held; returns the URLs asked for and the log lines. */

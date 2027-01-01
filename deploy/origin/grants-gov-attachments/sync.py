@@ -5,18 +5,23 @@ Runs after the daily load (grants-gov-attachments-sync.timer), never when someon
 open (posted) and forecasted opportunity in the server's copy of Grants.gov's daily file it lists the
 attachments through Grants.gov's public API, reads the new or changed ones, and builds one SQLite file with
 their text and a whole-word index. The file is built beside the live one and renamed into place, so readers
-only ever see a complete one. Then each opportunity's bundle goes to R2, the second copy.
+only ever see a complete one. Then each opportunity's bundle goes to R2, the second copy, and with --d1 what
+changed in the file to D1, the copy the Worker searches while the origin server cannot answer.
 
     sync.py --db DIR/grants-gov.sqlite     one run
     ... --dry-run          say what would be listed and removed; no requests, nothing written
-    ... --check            compare the served file and R2 with what this job holds, and open a few bundles; exit 1
-                           when they differ (grants-gov-attachments-copy-check.timer, daily)
+    ... --d1               then bring the D1 copy to the same rows
+    ... --d1-load          only that, and into an empty database: makes the tables and fills them; run again to resume
+    ... --d1-load --full   the same for one that is filled but wrong: empties it first
+    ... --check            compare the served file and R2 with what this job holds, and open a few bundles; with --d1
+                           also compare the D1 copy with the served file; exit 1 when they differ
+                           (grants-gov-attachments-copy-check.timer, daily)
     ... --full             list every open and forecasted opportunity again (done by itself once a week)
     ... --limit N          list at most N opportunities, then publish what is held
     ... --ids 1,2,3        list only these
     ... --create-bucket    make the R2 bucket if it is not there, and check it can be read
     ... --r2-dir DIR       write the bundles to this folder instead of R2
-    ... --allow-large      one run without the guards against losing much at once
+    ... --allow-large      one run without the guards against losing much at once, or writing much to D1
 
 What is listed: opportunities that are new, whose last-updated date in the daily file moved, that were last
 listed on the very day they were updated (a file can be added after the listing), that have a file to try
@@ -42,9 +47,17 @@ At most one request a second. MAX_429 answers of 429 in a row from Grants.gov, o
 row, stop the run; from another site they end only what is asked of that site. A stopped run changes nothing
 that is served, and the next one goes on from where it stopped. No requests during the daily load (QUIET).
 
+The D1 copy has the served file's tables, so the same queries answer from either, and two of its own (SYNC_TABLES) with
+a hash of each text and of each opportunity's rows: only what differs is written. Its index is the served file's too,
+over the files table: a text leaves it by the 'delete' command with the text still stored, and enters it from the row
+just stored, in one transaction, so the two cannot drift apart. rowids are D1's own. While a sync takes more than one
+transaction, or one was cut off, meta has no last_run_at and the Worker does not search it; the next run finishes it. D1
+failing costs the served file and the bundles nothing. It needs CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_D1_TOKEN.
+
 Files are read by attachment_reader.py, under its "Grants.gov" settings; the R2 client and the kept originals are the SAM.gov
 attachments job's, imported from it. The index's tokenizer comes from the Grants.gov loader. State, in <copy>/attachments/: state.sqlite, status.json (read by
-copy-health.py), sync.lock. Exit 0: fine; 3: status.json says ok:false; 1: --check found differences.
+copy-health.py), d1-status.json (the same), sync.lock. Exit 0: fine; 3: status.json says ok:false; 4: only the D1 copy
+was not brought up to date; 1: --check found differences.
 """
 from __future__ import annotations
 
@@ -56,6 +69,7 @@ import gzip
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import re
 import shutil
@@ -116,6 +130,7 @@ MAX_REMOVED = 0.20  # of the opportunities held, in one run
 MAX_TEXT_LOST = 0.10  # of the opportunities with text, in one run
 QUIET = (dt.time(10, 20), dt.time(10, 50))  # UTC; the daily load starts at 10:30
 EXIT_UNHEALTHY = 3
+EXIT_D1 = 4
 EASTERN = ZoneInfo("America/New_York")
 # How each kind of file is read, by extension; the others are at 1. A raised number has every file of that kind
 # read again once, by the next runs, although nothing about it changed at Grants.gov. A change to attachment_reader.py
@@ -171,12 +186,36 @@ CREATE INDEX attachments_file ON attachments(file_id);
 CREATE VIRTUAL TABLE files_fts USING fts5(text, content='files', content_rowid='rowid', tokenize='{TOKENIZER}');
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
+# The D1 copy. The same id is in deploy/grants-gov/wrangler.jsonc, twice; the tables are in deploy/grants-gov/attachments-schema.sql.
+D1_ID = "183b3bc5-eb08-428f-9f5c-fcd3e517b402"
+SYNC_TABLES = """
+CREATE TABLE file_sync (file_id TEXT PRIMARY KEY, hash TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE opportunity_sync (opportunity_id INTEGER PRIMARY KEY, hash TEXT NOT NULL);
+"""
+D1_MAX_FILES = 300  # texts added, changed or removed in one run: about a quarter of them
+# Rows written in one run, as D1 bills them: about 4 for a text and 3 for an attachment, index entries included. Its local
+# runtime does not count the search index's own pages; were they counted, a first load would be about 250,000 and 300 texts
+# 150,000, which these allow.
+D1_MAX_ROWS = 150_000
+D1_FIRST_MAX_ROWS = 1_500_000
+D1_OPPORTUNITIES = 100  # in one step
+D1_STATEMENTS = 80  # in one transaction
+UNINDEX = f"INSERT INTO files_fts (files_fts, rowid, text) SELECT 'delete', rowid, text FROM files WHERE file_id IN {loader.LISTED}"
+# A changed text keeps its row, which attachments may name.
+PUT_FILE = ("INSERT INTO files (file_id, chars, text) VALUES (?, CAST(? AS INTEGER), ?) "
+            "ON CONFLICT (file_id) DO UPDATE SET chars = excluded.chars, text = excluded.text")
+INDEX = "INSERT INTO files_fts (rowid, text) SELECT rowid, text FROM files WHERE file_id = ?"
+NOT_WHOLE = ("DELETE FROM meta WHERE key = 'last_run_at'", [])
+# Searches whose texts and scores a comparison looks at: the index is in step when they come out the same.
+PROBE = "SELECT f.file_id, bm25(files_fts) AS score FROM files_fts JOIN files f ON f.rowid = files_fts.rowid WHERE files_fts MATCH ?"
+PROBES = ("applicants", '"letter of intent"', "budget NOT research")
 COLUMNS = ("opportunity_id", "position", "attachment_id", "source", "folder", "name", "description", "mime",
            "size_bytes", "created", "url", "status", "reason", "file_id", "chars")
 LABEL_COLUMNS = {"folder_name": "TEXT", "created_at": "TEXT", "amendment": "INTEGER", "marked_up": "INTEGER NOT NULL DEFAULT 0",
                  "announcement_rank": "INTEGER", "page_state": "TEXT", "page_state_note": "TEXT", "replaced_by": "TEXT",
                  "replaced_by_url": "TEXT", "updated": "TEXT", "updated_at": "TEXT", "ocr_pages": "INTEGER"}
 COLUMNS += tuple(LABEL_COLUMNS)
+PUT_ROWS = f"INSERT INTO attachments ({', '.join(COLUMNS)}) SELECT {', '.join(f'value ->> {i}' for i in range(len(COLUMNS)))} FROM json_each(?)"
 # What this job keeps besides: the link a pointer names, whether to try again, and which extractor read it when.
 PRIVATE = ("link", "pending", "version", "read_at")
 OUTCOME = ("status", "reason", "file_id", "chars", "ocr_pages", "url", *PRIVATE)  # what reading a file fills in
@@ -1198,6 +1237,192 @@ def sync_bundles(state: sqlite3.Connection, store, now: dt.datetime, everything:
     return stats, [f"R2: {failed} bundles not written or deleted"] if failed else []
 
 
+# --- The D1 copy ------------------------------------------------------------------
+
+
+class Served:
+    """The served file as the D1 copy is to hold it: what is in it, by file and by opportunity, each with a hash."""
+
+    def __init__(self, db: sqlite3.Connection):
+        self.db = db
+        meta = dict(db.execute("SELECT key, value FROM meta"))
+        if meta.get("schema_version") != SCHEMA_VERSION or not meta.get("last_run_at"):
+            raise Refused("the served file is not of this release; the next run builds a new one")
+        self.read_at = meta["last_run_at"]
+        self.files: dict[str, str] = {}
+        self.bytes: dict[str, int] = {}
+        for file_id, chars, text in db.execute("SELECT file_id, chars, text FROM files ORDER BY file_id"):
+            self.files[file_id] = hashlib.sha256(f"{chars}\n{text}".encode()).hexdigest()[:32]
+            self.bytes[file_id] = len(text.encode())
+        self.rows: dict[int, list[tuple]] = {}
+        for row in db.execute(f"SELECT {', '.join(COLUMNS)} FROM attachments ORDER BY opportunity_id, position"):
+            self.rows.setdefault(row[0], []).append(row)
+        self.opportunities = {number: hashlib.sha256(loader.compact([COLUMNS, rows]).encode()).hexdigest()[:32] for number, rows in self.rows.items()}
+
+
+@contextlib.contextmanager
+def served_copy(path: Path):
+    """The served file as it is now, for the whole block."""
+    if not path.exists():
+        raise Refused("no run has finished yet")
+    with contextlib.closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, isolation_level=None, timeout=30)) as db:
+        db.execute("BEGIN")
+        yield Served(db)
+
+
+def statements_of(schema: str) -> list[str]:
+    return [" ".join(sql.split()) for sql in re.sub(r"--[^\n]*", "", schema).split(";") if sql.strip()]
+
+
+def copy_state(d1) -> str:
+    """"ok", "unfinished" (its first load is not done), "empty", or "other": laid out by another release."""
+    wanted = {re.search(r"TABLE (\w+)", sql)[1]: sql for sql in statements_of(SERVED_SCHEMA + SYNC_TABLES) if "TABLE" in sql}
+    there = {name: " ".join(sql.split()) for name, sql in loader.d1_tables(d1).items() if name in wanted}
+    if there != wanted:
+        return "other" if there else "empty"
+    return "ok" if d1.query("SELECT key FROM meta LIMIT 1") else "unfinished"
+
+
+def copy_steps(served: Served, files: list[str], opportunities: list[int], gone_files: list[str], gone: list[int]):
+    """(bytes, statements) for each thing to write. A text goes in before the rows that name it and out after them, and each
+    step gives the same rows when it is done twice."""
+    for file_id in files:
+        chars, text = served.db.execute("SELECT chars, text FROM files WHERE file_id = ?", (file_id,)).fetchone()
+        yield served.bytes[file_id], [
+            (UNINDEX, [loader.compact([file_id])]),
+            (PUT_FILE, [file_id, str(chars), text]),
+            (INDEX, [file_id]),
+            ("INSERT OR REPLACE INTO file_sync (file_id, hash) VALUES (?, ?)", [file_id, served.files[file_id]])]
+    for start in range(0, len(opportunities), D1_OPPORTUNITIES):
+        some = opportunities[start:start + D1_OPPORTUNITIES]
+        rows = loader.compact([row for number in some for row in served.rows[number]])
+        yield len(rows.encode()), [
+            (f"DELETE FROM attachments WHERE opportunity_id IN {loader.LISTED}", [loader.compact(some)]),
+            (PUT_ROWS, [rows]),
+            ("INSERT OR REPLACE INTO opportunity_sync (opportunity_id, hash) SELECT value ->> 0, value ->> 1 FROM json_each(?)",
+             [loader.compact([(number, served.opportunities[number]) for number in some])])]
+    for start in range(0, len(gone), D1_OPPORTUNITIES):
+        ids = loader.compact(gone[start:start + D1_OPPORTUNITIES])
+        yield len(ids), [(f"DELETE FROM {table} WHERE opportunity_id IN {loader.LISTED}", [ids]) for table in ("attachments", "opportunity_sync")]
+    for file_id in gone_files:
+        ids = loader.compact([file_id])
+        yield len(ids), [(UNINDEX, [ids]), *((f"DELETE FROM {table} WHERE file_id IN {loader.LISTED}", [ids]) for table in ("files", "file_sync"))]
+
+
+def sync_copy(path: Path, d1, *, first: bool = False, large: bool = False, again: bool = False) -> str:
+    """Make the D1 copy match the served file, from nothing when `again`. Returns when the texts both then hold were read."""
+    started = time.monotonic()
+    with served_copy(path) as served:
+        state = "other" if again else copy_state(d1)
+        if state != "ok" and not first:
+            raise Refused("D1 has no finished load; run once with --d1-load" if state != "other" else
+                          "D1 is laid out by another release; run once with --d1-load, which fills it again")
+        if state in ("empty", "other"):
+            # The rows that name a text go before the texts.
+            d1.run([(f"DROP TABLE IF EXISTS {table}", []) for table in ("attachments", "files_fts", "files", "meta", "file_sync", "opportunity_sync")]
+                   + [(sql, []) for sql in statements_of(SERVED_SCHEMA + SYNC_TABLES)])
+            log("D1: made the tables")
+        held = {row["file_id"]: row["hash"] for row in d1.query("SELECT file_id, hash FROM file_sync")}
+        held_rows = {row["opportunity_id"]: row["hash"] for row in d1.query("SELECT opportunity_id, hash FROM opportunity_sync")}
+        files = [file_id for file_id, value in served.files.items() if held.get(file_id) != value]
+        opportunities = [number for number, value in served.opportunities.items() if held_rows.get(number) != value]
+        gone_files, gone = sorted(held.keys() - served.files.keys()), sorted(held_rows.keys() - served.opportunities.keys())
+        changed = [file_id for file_id in files if file_id in held]
+        if too_large := [file_id for file_id in files if served.bytes[file_id] > loader.VALUE_BYTES]:
+            raise Refused(f"{len(too_large):,} texts are too large for D1 (such as {too_large[0]}); nothing written")
+        # An opportunity's old rows are counted as as many as its new ones; of a removed one the number is not known here.
+        rows = sum(len(served.rows[number]) * (2 if number in held_rows else 1) for number in opportunities)
+        estimate = 4 * (len(files) + len(gone_files)) + 3 * rows + len(opportunities) + 10 * len(gone)
+        log(f"D1: {len(files) - len(changed):,} texts to add, {len(changed):,} to change, {len(gone_files):,} to remove; the attachments of "
+            f"{len(opportunities):,} opportunities to write, of {len(gone):,} to remove; about {estimate:,} rows to write")
+        unusual = large or state != "ok"
+        cap = D1_FIRST_MAX_ROWS if unusual else D1_MAX_ROWS
+        if not unusual and len(files) + len(gone_files) > D1_MAX_FILES:
+            raise Refused(f"{len(files) + len(gone_files):,} texts would change in D1, over the limit of {D1_MAX_FILES:,}; nothing written. "
+                          "If that is right, run once with --allow-large")
+        if estimate > cap:
+            raise Refused(f"about {estimate:,} rows would be written to D1, over the limit of {cap:,}; nothing written. "
+                          "If that is right, run once with --allow-large")
+        before, batches, shown = d1.written, 0, time.monotonic()
+        pending: list = []
+        size = 0
+        for length, statements in copy_steps(served, files, opportunities, gone_files, gone):
+            if pending and (size + length > loader.BATCH_BYTES or len(pending) + len(statements) > D1_STATEMENTS):
+                # More than one transaction: from the first to the last the copy says of itself that it cannot be searched.
+                d1.run(pending if batches else [NOT_WHOLE, *pending])
+                batches, pending, size = batches + 1, [], 0
+                if d1.written - before > cap:
+                    raise Refused(f"{d1.written - before:,} rows written to D1, over the limit of {cap:,}; stopped, what is written stays, "
+                                  "and the next run goes on from there")
+                if time.monotonic() - shown > 10:
+                    shown = time.monotonic()
+                    log(f"D1: {batches:,} batches, {d1.written - before:,} rows written")
+            pending += statements
+            size += length
+        # Last, with the last rows: last_run_at is what makes the copy whole again.
+        pending += loader.table_changes(d1, served.db, "meta", ("key", "value"), 1)
+        if pending:
+            d1.run(pending)
+        if first:
+            d1.query("ANALYZE")  # the query planner's statistics, which the served file has too
+        if problems := copy_differences(d1, served):
+            raise loader.D1Error("D1 does not match the served file: " + "; ".join(problems))
+    log(f"{copy_line(served)}, {d1.written:,} rows written, {time.monotonic() - started:.0f} s")
+    return served.read_at
+
+
+def copy_line(served: Served) -> str:
+    return f"D1 matches: read {served.read_at}, {len(served.files):,} texts, {sum(map(len, served.rows.values())):,} attachments of {len(served.rows):,} opportunities"
+
+
+def copy_differences(d1, served: Served) -> list[str]:
+    """What differs between D1 and the served file, from the rows themselves and not only from the hashes kept there; empty when they match."""
+    if (state := copy_state(d1)) != "ok":
+        return ["laid out by another release" if state == "other" else "no finished load"]
+    out = []
+
+    def compare(what: str, ours: dict, theirs: dict) -> None:
+        for how, ids in (("missing", ours.keys() - theirs.keys()), ("extra", theirs.keys() - ours.keys()),
+                         ("different", {one for one in ours.keys() & theirs.keys() if ours[one] != theirs[one]})):
+            if ids:
+                out.append(f"{len(ids):,} {what} {how} (such as {', '.join(map(str, sorted(ids)[:3]))})")
+
+    def pages(sql: str, start: list[str], after):
+        """Every row of a query that goes on from the last one it gave."""
+        while rows := d1.query(sql, *start):
+            yield from rows
+            start = after(rows[-1])
+
+    compare("texts by hash", served.files, {row["file_id"]: row["hash"] for row in d1.query("SELECT file_id, hash FROM file_sync")})
+    lengths = "SELECT file_id, chars, length(text) AS length FROM files"
+    compare("texts", {row[0]: row[1:] for row in served.db.execute(lengths)},
+            {row["file_id"]: (row["chars"], row["length"]) for row in
+             pages(f"{lengths} WHERE file_id > ? ORDER BY file_id LIMIT 300", [""], lambda row: [row["file_id"]])})
+    theirs: dict[int, list[tuple]] = {}
+    for row in pages(f"SELECT {', '.join(COLUMNS)} FROM attachments WHERE (opportunity_id, position) > (CAST(? AS INTEGER), CAST(? AS INTEGER)) "
+                     "ORDER BY opportunity_id, position LIMIT 1000", ["-1", "-1"], lambda row: [str(row["opportunity_id"]), str(row["position"])]):
+        theirs.setdefault(row["opportunity_id"], []).append(tuple(row[name] for name in COLUMNS))
+    compare("opportunities' attachments", served.rows, theirs)
+    indexed = d1.query("SELECT count(*) AS n FROM files_fts_docsize")[0]["n"]
+    if indexed != len(served.files):
+        out.append(f"{indexed:,} texts in the search index, the served file {len(served.files):,}")
+    for words in PROBES:
+        ours = dict(served.db.execute(PROBE, (words,)))
+        found = {row["file_id"]: row["score"] for row in d1.query(PROBE, words)}
+        if ours.keys() != found.keys() or not all(math.isclose(ours[one], found[one], rel_tol=1e-6) for one in ours):
+            out.append(f"a search for {words} finds {len(found):,} texts, in the served file {len(ours):,}" if ours.keys() != found.keys()
+                       else f"a search for {words} ranks its texts otherwise")
+    if changes := loader.table_changes(d1, served.db, "meta", ("key", "value"), 1):
+        out.append(f"meta: {len(changes)} rows differ")
+    return out
+
+
+def d1_step(path: Path, folder: Path, connect, **how) -> int:
+    """sync_copy as the last step of a run, whatever became of the rest of it: the served file and the bundles are in place by
+    then and stay so. copy-health.py reads d1-status.json."""
+    return EXIT_D1 if loader.noted_step(folder / "d1-status.json", "last_run_at", lambda: sync_copy(path, connect(), **how)) else 0
+
+
 # --- One run ----------------------------------------------------------------------
 
 
@@ -1384,8 +1609,8 @@ def read_back(state: sqlite3.Connection, store, served: Path, day: int, most: in
     return problems
 
 
-def check(args, folder: Path, served: Path, store, now=now_utc) -> int:
-    """--check: the served file and the bucket against the state. Writes nothing."""
+def check(args, folder: Path, served: Path, store, now=now_utc, d1=None) -> int:
+    """--check: the served file and the bucket against the state, and with d1() the D1 copy against the served file. Writes nothing."""
     if not (folder / "state.sqlite").exists() or not served.exists():
         log("no run has finished yet")
         return 1
@@ -1398,10 +1623,10 @@ def check(args, folder: Path, served: Path, store, now=now_utc) -> int:
         if served_meta(served).get("schema_version") != SCHEMA_VERSION:
             log("the served file is from the version before; the next run builds a new one, nothing compared")
             return 0
-        return compare(folder, served, store, now())
+        return compare(folder, served, store, now(), d1)
 
 
-def compare(folder: Path, served: Path, store, now: dt.datetime) -> int:
+def compare(folder: Path, served: Path, store, now: dt.datetime, d1=None) -> int:
     state = sqlite3.connect(f"{(folder / 'state.sqlite').resolve().as_uri()}?mode=ro", uri=True, timeout=30)
     problems = check_served(served, state)
     with contextlib.closing(sqlite3.connect(f"{served.resolve().as_uri()}?mode=ro", uri=True)) as db:
@@ -1421,6 +1646,15 @@ def compare(folder: Path, served: Path, store, now: dt.datetime) -> int:
             problems.append(f"R2: {behind:,} bundles older than the served file")
         problems += read_back(state, store(), served, now.toordinal())
     state.close()
+    if d1:
+        try:
+            with served_copy(served) as held:
+                found = copy_differences(d1(), held)
+                problems += [f"D1: {problem}" for problem in found]
+                if not found:
+                    log(copy_line(held))
+        except (Refused, loader.D1Error) as error:
+            problems.append(f"D1: {error}")
     for problem in problems:
         log(f"DIFFERS: {problem}")
     log("differences found" if problems else "all in step")
@@ -1436,10 +1670,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--limit", type=int, help="list at most this many opportunities")
     parser.add_argument("--ids", type=lambda value: [int(one) for one in value.split(",")], help="list only these opportunities")
     parser.add_argument("--full", action="store_true", help="list every opportunity again")
-    parser.add_argument("--allow-large", action="store_true", help="accept losing much at once")
+    parser.add_argument("--allow-large", action="store_true", help="accept losing much at once, and writing much to D1")
+    parser.add_argument("--d1", action="store_true", help="then write what changed to the D1 copy; with --check, compare it too")
     only = parser.add_mutually_exclusive_group()
     only.add_argument("--dry-run", action="store_true", help="say what would be done, without requests")
     only.add_argument("--check", action="store_true", help="only compare the served file and R2 with the state")
+    only.add_argument("--d1-load", action="store_true", help="only fill an empty D1 database from the served file; resumes")
     only.add_argument("--create-bucket", action="store_true", help="only make the R2 bucket")
     args = parser.parse_args(argv)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
@@ -1450,13 +1686,21 @@ def main(argv: list[str] | None = None) -> int:
         def store():
             return Folder(args.r2_dir) if args.r2_dir else Bucket(args.credentials, cloud)
 
+        def copy():
+            return loader.D1(D1_ID)
+
         if args.create_bucket:
             return 0 if Bucket(args.credentials, cloud).create() else 1
         if args.check:
-            return check(args, folder, served, store)
+            return check(args, folder, served, store, d1=copy if args.d1 else None)
         folder.mkdir(exist_ok=True)
         with only_run(folder):
-            return sync(args, folder, served, Web(client), store)
+            if args.d1_load:
+                return d1_step(served, folder, copy, first=True, large=args.allow_large, again=args.full)
+            code = sync(args, folder, served, Web(client), store)
+            # Also after a run that failed or had nothing to do: D1 may still be behind the served file.
+            behind = d1_step(served, folder, copy, large=args.allow_large) if args.d1 and not args.dry_run else 0
+            return code or behind
 
 
 if __name__ == "__main__":

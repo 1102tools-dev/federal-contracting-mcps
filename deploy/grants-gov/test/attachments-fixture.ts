@@ -1,5 +1,6 @@
 // The attachments file as the origin server has it, small and hand-made, and the
-// R2 bucket made from the same rows. Opportunity IDs are those of fixture.ts.
+// R2 bucket and the D1 copy made from the same rows. Opportunity IDs are those of fixture.ts.
+import {readFileSync} from "node:fs";
 import {DatabaseSync} from "node:sqlite";
 import {gzipSync} from "node:zlib";
 import type {Bucket} from "../src/attachments.ts";
@@ -89,4 +90,45 @@ export function buildBucket(db = buildAttachments(), status: Record<string, unkn
     const bytes = objects.get(key);
     return bytes ? {body: new Response(bytes as any).body} : null;
   }};
+}
+
+const FULL_SCHEMA = readFileSync(new URL("../attachments-schema.sql", import.meta.url), "utf8");
+/** Every row of a table, put into another database's. */
+function into(target: DatabaseSync, source: DatabaseSync, table: string): void {
+  for (const row of source.prepare(`SELECT * FROM ${table}`).all() as Record<string, any>[]) {
+    // Without what a row of the first layout does not have, so that the column's default stands.
+    const given = Object.entries(row).filter(([, value]) => value !== null);
+    target.prepare(`INSERT INTO ${table} (${given.map(([column]) => column).join(", ")}) VALUES (${given.map(() => "?").join(", ")})`).run(...given.map(([, value]) => value));
+  }
+}
+
+/** The attachments file with today's tables (attachments-schema.sql), its index built whole as the job builds it. */
+export function buildServed(rows = ATTACHMENTS, meta: Record<string, string> = {}): DatabaseSync {
+  const db = new DatabaseSync(":memory:");
+  db.exec(FULL_SCHEMA);
+  const made = buildAttachments(":memory:", rows, {schema_version: "3", ...meta});
+  for (const table of ["files", "attachments", "meta"]) into(db, made, table);
+  db.exec("INSERT INTO files_fts (files_fts) VALUES ('rebuild')");
+  return db;
+}
+
+/** The D1 copy of that file as the job leaves it after some days (deploy/origin/grants-gov-attachments/sync.py): the same tables, each text
+ * indexed by itself, in another order, one of them changed since and one that is gone. */
+export function buildCopy(served: DatabaseSync): DatabaseSync {
+  const db = new DatabaseSync(":memory:");
+  db.exec(FULL_SCHEMA);
+  const unindex = (file: string) => db.prepare("INSERT INTO files_fts (files_fts, rowid, text) SELECT 'delete', rowid, text FROM files WHERE file_id = ?").run(file);
+  const put = (file: string, chars: number, text: string) => {
+    unindex(file);
+    db.prepare("INSERT INTO files (file_id, chars, text) VALUES (?, ?, ?) ON CONFLICT (file_id) DO UPDATE SET chars = excluded.chars, text = excluded.text").run(file, chars, text);
+    db.prepare("INSERT INTO files_fts (rowid, text) SELECT rowid, text FROM files WHERE file_id = ?").run(file);
+  };
+  put("gone", 31, "Telehealth that is here no more");
+  const files = (served.prepare("SELECT file_id, chars, text FROM files").all() as any[]).reverse();
+  if (files.length) put(files[0].file_id, 21, "Telehealth, once said");
+  for (const {file_id, chars, text} of files) put(file_id, chars, text);
+  unindex("gone");
+  db.exec("DELETE FROM files WHERE file_id = 'gone'");
+  for (const table of ["attachments", "meta"]) into(db, served, table);
+  return db;
 }

@@ -51,7 +51,9 @@ check runs on the origin server itself and looks for:
 - Grants.gov attachments job (grants-gov-attachments-sync.service), after its first run:
   status.json ok:false (a run still going is given GRANTS_GOV_ATTACHMENTS_RUN_HOURS), no good run
   for GRANTS_GOV_ATTACHMENTS_MAX_AGE_HOURS, or one opportunity that failed
-  GRANTS_GOV_ATTACHMENTS_FAILING_RUNS runs in a row. Its daily comparison with the copy on Cloudflare
+  GRANTS_GOV_ATTACHMENTS_FAILING_RUNS runs in a row; or its D1 backup (d1-status.json, written by the same
+  job) not brought up to date by its last run, or more than GRANTS_GOV_ATTACHMENTS_D1_MAX_LAG_HOURS behind the
+  texts served here. Its daily comparison with the copies on Cloudflare
   (grants-gov-attachments-copy-check.service) shows here as a failed unit
 - SAM.gov API key (shared by the entity updates and the attachments job): expiring within
   SAM_KEY_WARN_DAYS days, or expired. The date is SAM_API_KEY_EXPIRES from this check's
@@ -78,6 +80,7 @@ EnvironmentFile. Usage: copy-health.py [--dry-run] [--json]
 """
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import fnmatch
 import json
@@ -122,6 +125,7 @@ GRANTS_GOV_D1_MAX_LAG_DAYS = 1
 GRANTS_GOV_ATTACHMENTS_MAX_AGE_HOURS = 50  # one good run a day, after the daily file
 GRANTS_GOV_ATTACHMENTS_RUN_HOURS = 4.5  # its unit ends a run after 4
 GRANTS_GOV_ATTACHMENTS_FAILING_RUNS = 4  # two days of runs
+GRANTS_GOV_ATTACHMENTS_D1_MAX_LAG_HOURS = 36  # each run ends by bringing it up to date
 # Both jobs stop when the SAM.gov API key expires; SAM.gov sends no reminder, so warn this far ahead.
 SAM_KEY_WARN_DAYS = 30
 UPDATE_STAMP = Path(os.environ.get("UPDATE_OK_STAMP", str(ROOT / ".applied-config" / "last-ok-run")))
@@ -619,7 +623,33 @@ def grants_gov_attachments_problems(var: Path, now: dt.datetime) -> list[str]:
         out.insert(0, f"grants-gov-attachments: last run failed: {why or 'no reason given'}")
     elif days is None or days * 24 > GRANTS_GOV_ATTACHMENTS_MAX_AGE_HOURS:
         out.insert(0, f"grants-gov-attachments: last good run {status.get('last_ok_at') or 'unknown'}")
-    return out
+    return out + grants_gov_attachments_d1_problems(var)
+
+
+def grants_gov_attachments_d1_problems(var: Path) -> list[str]:
+    """How far the D1 copy of the attachments is behind the served file; nothing before the first run that writes it."""
+    path, status = var / "grants-gov-copy" / "db" / "grants-gov-attachments.sqlite", var / "grants-gov-copy" / "attachments" / "d1-status.json"
+    if not (path.exists() and status.exists()):
+        return []
+    try:
+        with contextlib.closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)) as con:
+            row = con.execute("SELECT value FROM meta WHERE key = 'last_run_at'").fetchone()
+    except sqlite3.Error as e:
+        return [f"grants-gov-attachments: served file unreadable ({type(e).__name__})"]
+    try:
+        note = json.loads(status.read_text())
+        held = note.get("last_run_at")
+        lag = (parse_time(row[0]) - parse_time(held)).total_seconds() / 3600 if row and held else None
+    except (OSError, ValueError, TypeError, AttributeError) as e:
+        return [f"grants-gov-attachments D1 backup: status unreadable ({type(e).__name__})"]
+    if lag is None:
+        return ["grants-gov-attachments D1 backup: never matched this server's file"]
+    if lag > GRANTS_GOV_ATTACHMENTS_D1_MAX_LAG_HOURS:
+        return [f"grants-gov-attachments D1 backup: holds the texts read {held}, {lag:.0f} hours behind this server's file"]
+    if note.get("ok") is not True:
+        # A sync that was cut off also leaves it unsearchable until the next one.
+        return [f"grants-gov-attachments D1 backup: last update failed: {str(note.get('why') or 'no reason given')[:200]}"]
+    return []
 
 
 def disabled_files(var: Path) -> list[str]:
@@ -787,6 +817,8 @@ AREAS = (
                                                                "answers would come from older data or not at all."),
     ("grants-gov-attachments-copy-check", "Grants.gov attachments backup", "Nobody is affected: the server is answering. The copy on "
                                           "Cloudflare that stands in for it does not match."),
+    ("grants-gov-attachments D1 backup", "Grants.gov attachments backup", "Nobody is affected: the server is answering. If it went down "
+                                         "now, attachment searches would answer from older texts or not at all."),
     ("grants-gov-attachments", "Grants.gov attachments", "Searches still work. New or changed attachments may be missing until the next good run."),
     ("grants-gov", "Grants.gov data update", "Lookups still answer, from the last good copy."),
     ("mcp-origin-update", "Automatic server updates", "New releases may not be going live."),

@@ -15,6 +15,14 @@
       "binding": "DB",
       "database_name": "grants-gov",
       "database_id": "200b9121-4348-4128-8a3d-54e626473986"
+    },
+    // The text of attachments and its word index, searched only while the origin server cannot answer
+    // (src/attachments.ts). deploy/origin/grants-gov-attachments/sync.py keeps it matching the origin
+    // server's attachments file; until it is filled, attachments cannot be searched from here.
+    {
+      "binding": "ATTACHMENTS_INDEX",
+      "database_name": "grants-gov-attachments",
+      "database_id": "183b3bc5-eb08-428f-9f5c-fcd3e517b402"
     }
   ],
   // The text of attachments, one object per opportunity, read only while the origin server cannot
@@ -88,6 +96,14 @@
           "binding": "DB",
           "database_name": "grants-gov",
           "database_id": "200b9121-4348-4128-8a3d-54e626473986"
+        },
+        // The text of attachments and its word index, searched only while the origin server cannot answer
+        // (src/attachments.ts). deploy/origin/grants-gov-attachments/sync.py keeps it matching the origin
+        // server's attachments file; until it is filled, attachments cannot be searched from here.
+        {
+          "binding": "ATTACHMENTS_INDEX",
+          "database_name": "grants-gov-attachments",
+          "database_id": "183b3bc5-eb08-428f-9f5c-fcd3e517b402"
         }
       ],
       // The text of attachments, one object per opportunity, read only while the origin server cannot

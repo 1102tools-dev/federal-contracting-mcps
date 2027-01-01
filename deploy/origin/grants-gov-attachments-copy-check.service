@@ -14,9 +14,11 @@ Type=oneshot
 # install-units.sh replaces origin with the account that owns /opt/mcp-origin.
 User=origin
 Group=origin
-# Every bundle by name and by what was last sent, and a few opened, others each day. It writes nothing.
+# Every bundle by name and by what was last sent, and a few opened, others each day; and the D1 copy's texts, rows
+# and index against the served file. It writes nothing.
 # Exit 1: they differ; the journal says where.
-ExecStart=/usr/local/bin/uv run --no-project --with pymupdf --with python-docx --with openpyxl --with olefile --with xlrd --with httpx python3 /opt/mcp-origin/sync/grants-gov-attachments-sync.py --check --db /var/lib/grants-gov-copy/db/grants-gov.sqlite --credentials %d/cloudflare
+EnvironmentFile=-/etc/sam-history/d1.env
+ExecStart=/usr/local/bin/uv run --no-project --with pymupdf --with python-docx --with openpyxl --with olefile --with xlrd --with httpx python3 /opt/mcp-origin/sync/grants-gov-attachments-sync.py --check --db /var/lib/grants-gov-copy/db/grants-gov.sqlite --credentials %d/cloudflare --d1
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=grants-gov-attachments-copy-check

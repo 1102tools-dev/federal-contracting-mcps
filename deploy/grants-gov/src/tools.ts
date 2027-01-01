@@ -5,7 +5,7 @@
 import CONTRACT from "../tools-contract.json" with {type: "json"};
 import {PARTIAL, byDepartment, byOffice, countedTwice, listed as listedAgencies, matchAgencies, type Agency, type Match, type Unfiled} from "./agencies.ts";
 import {FILED_ELSEWHERE} from "./agency-names.ts";
-import {asksForText, attachmentFields, attachmentStatus, choosePassages, findAttachments, insideAttachments, insideFiles, laterPart, newest, noAttachments, outdatedPage, outdatedPages, pageNote, rank, searchFailed, shownFiles, shownMatches, updated, type AttachmentsEnv, type Inside} from "./attachments.ts";
+import {asksForText, attachmentFields, attachmentStatus, choosePassages, findAttachments, indexOf, insideAttachments, insideFiles, laterPart, newest, noAttachments, outdatedPage, outdatedPages, pageNote, rank, searchFailed, shownFiles, shownMatches, updated, type AttachmentsEnv, type Inside} from "./attachments.ts";
 import {DataMissing, INSTRUMENTS, ToolError, quoted, validateArgs} from "./args.ts";
 import {doubleQuoted, keywordQuery} from "./keywords.ts";
 import {listingTitles} from "./listings.ts";
@@ -895,7 +895,8 @@ async function searchInside(db: Database, args: Row, one: {id: number | null; nu
   const {words, exact, notes: keywordNotes, ifNone, without} = keywordQuery(args.keywords, false, "attachments", true);
   if (words.length > MAX_WORDS) throw new ToolError(`keywords has ${words.length} words and phrases. For one opportunity, use at most ${MAX_WORDS} in a call.`);
   rangesOf(args);
-  if (!env.ATTACHMENTS_DB) {
+  const index = indexOf(env);
+  if (!index) {
     // Before the first read: D1 bills by rows read.
     env.ATTACHMENTS_FAILED?.();
     throw searchFailed("failed");
@@ -918,7 +919,7 @@ async function searchInside(db: Database, args: Row, one: {id: number | null; nu
   }
   const query = buildQuery(attachmentFilters(args), ref, today, false, true);
   const failing = await unmatched(db, query, row.id);
-  const read = await insideAttachments(env.ATTACHMENTS_DB, failing.length ? [] : exact, failing.length || !without ? null : without.exact, row.id);
+  const read = await insideAttachments(index, failing.length ? [] : exact, failing.length || !without ? null : without.exact, row.id);
   if (read.state !== "ok") {
     if (read.state !== "none") env.ATTACHMENTS_FAILED?.();
     throw searchFailed(read.state);
@@ -974,15 +975,16 @@ async function searchAttachments(db: Database, raw: Record<string, unknown>, env
   // The attachments' own index always holds whole words.
   const {notes: keywordNotes, ifNone, ...sought} = keywordQuery(args.keywords, false, "attachments");
   rangesOf(args);
-  if (!env.ATTACHMENTS_DB) {
-    // For as long as the origin server cannot answer, which can be a minute. Before the first read: D1 bills by rows read.
+  const index = indexOf(env);
+  if (!index) {
+    // Before the first read: D1 bills by rows read.
     env.ATTACHMENTS_FAILED?.();
     throw searchFailed("failed");
   }
   const today = easternToday();
   const ref = await reference(db);
   const query = buildQuery(attachmentFilters(args), ref, today, false, true);
-  const hits = await findAttachments(env.ATTACHMENTS_DB, sought);
+  const hits = await findAttachments(index, sought);
   if (hits.state !== "ok") {
     if (hits.state !== "none") env.ATTACHMENTS_FAILED?.();
     throw searchFailed(hits.state);
@@ -995,7 +997,7 @@ async function searchAttachments(db: Database, raw: Record<string, unknown>, env
   const ranked = rank(new Map(results.map(({id}) => [id as number, hits.found.get(id)!])));
   const total = ranked.length;
   const page = ranked.slice(offset, offset + limit);
-  const [grants, matches] = await Promise.all([readGrants(db, page.map(({id}) => id), SUMMARY_COLUMNS), shownMatches(env.ATTACHMENTS_DB, sought, quotedPart(args.keywords), page, hits.read)]);
+  const [grants, matches] = await Promise.all([readGrants(db, page.map(({id}) => id), SUMMARY_COLUMNS), shownMatches(index, sought, quotedPart(args.keywords), page, hits)]);
   if (!matches) {
     env.ATTACHMENTS_FAILED?.();
     throw searchFailed("failed");

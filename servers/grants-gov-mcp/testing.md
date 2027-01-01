@@ -1,6 +1,6 @@
 # Grants.gov MCP: Testing
 
-553 regression tests run offline: 270 for the hosted Worker (`deploy/grants-gov/test`), 149 for the daily loader (`tests/test_grants_gov_loader.py`) and 134 for the attachments job (`tests/test_grants_gov_attachments.py`). This server is hosted only, so there is no Python package to test. [tests/README.md](tests/README.md) says what each file covers.
+622 regression tests run offline: 281 for the hosted Worker (`deploy/grants-gov/test`), 149 for the daily loader (`tests/test_grants_gov_loader.py`) and 192 for the attachments job (`tests/test_grants_gov_attachments.py`). This server is hosted only, so there is no Python package to test. [tests/README.md](tests/README.md) says what each file covers.
 
 ## What is tested
 
@@ -14,6 +14,7 @@
 - **What the call log keeps.** Filter names, note codes, a rough count and whether an attachment's text was opened, all from fixed lists; a test sends marked values through every tool and checks that none reach the log.
 - **The loader.** Reading the daily file, refusing a bad one or one whose format changed in any stored field, and swapping it in whole.
 - **The attachments job.** Which files are new or changed, the text of each file type, which announcement is newest, pages followed instead of files, and going on after a failed or stopped run.
+- **Attachment search while the origin server cannot answer.** The same questions must give the same answers from the second database as from the origin server's file, and a second database that is not whole must give none. The job's writes to it are cut off at every step, sent twice, and compared row by row and search by search.
 
 ## How to run the tests
 
@@ -53,6 +54,15 @@ uv run --no-project --python 3.12 --with pytest --with pymupdf --with python-doc
 - The loader accepts a file that is missing exactly half the forecasts, agency codes written with dots, and a renamed field on a first load, when there is no earlier data to compare with.
 
 ## History
+
+### 2027-01-01 Attachment Search While the Origin Server Cannot Answer
+
+- **Before:** `search_attachments` was refused for as long as the origin server could not answer, since only that server had the word index.
+- **Now:** the attachments job ends each run by writing what changed to a second database with the same tables and index, and the Worker searches that with the same queries. One attachment's text still comes from its bundle, as before.
+- **Never part of an answer:** while a run needs more than one write, or after one that was cut off, the second database is not searched, and the call is refused with the same words as before. The same goes for one that is missing, empty or of another layout, and for one that changes during a search.
+- **What is written:** only texts and attachment rows that differ, with the index in the same write. A change to more than 300 texts is refused unless asked for.
+- **Checked every day:** the copy check compares each text's length and hash, every attachment row, the run's facts and the results of three searches with the origin server's file. The health check reports a second database that was not brought up to date.
+- **Verification:** 11 new tests in `attachments-copy.test.ts`: 30 searches with their pages and in five opportunities, and 12 filters, give the same answers from both, notes, order and passages included. 58 new tests for the job and 1 for the health check. In the database service's own local runtime, 10 searches also gave the same answers, and 1,300 made-up texts of 65,000 characters took 5,200 rows to write. Worker 281 passed, loader 149 passed, attachments job 192 passed, shared edge 86 passed.
 
 ### 2027-01-01 Attachment Reads in the Call Log
 

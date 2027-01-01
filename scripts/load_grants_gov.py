@@ -1042,16 +1042,22 @@ def sync_d1(path: Path, d1: D1, *, first: bool = False, large: bool = False, onl
 
 
 def d1_step(path: Path, status: Path | None, connect: Callable[[], D1], **how) -> int:
-    """sync_d1 as the last step of a run: a failure is reported, never raised."""
+    """sync_d1 as the last step of a run."""
+    return noted_step(status, "file_date", lambda: sync_d1(path, connect(), **how))
+
+
+def noted_step(status: Path | None, fact: str, step: Callable[[], str]) -> int:
+    """A D1 step, which returns what D1 then holds (`fact`): a failure is reported, never raised.
+    The attachments job's (deploy/origin/grants-gov-attachments/sync.py) is run with this too."""
     try:
-        note: dict = {"ok": True, "file_date": sync_d1(path, connect(), **how)}
+        note: dict = {"ok": True, fact: step()}
     except (Refused, D1Error, OSError, sqlite3.Error, KeyError, ValueError) as error:
         note = {"ok": False, "why": f"{type(error).__name__}: {error}"}
         log(f"D1 FAILED, the live database is not affected: {note['why']}")
     if status:
-        # copy-health.py reads this; after a failure the last date D1 was known to hold stays.
+        # copy-health.py reads this; after a failure what D1 was last known to hold stays.
         with contextlib.suppress(OSError, ValueError):
-            note = {"file_date": json.loads(status.read_text()).get("file_date"), **note}
+            note = {fact: json.loads(status.read_text()).get(fact), **note}
         note["checked_at"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         new = status.with_name(f"{status.name}.new")
         new.write_text(json.dumps(note) + "\n")
