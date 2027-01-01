@@ -1,11 +1,11 @@
 # SAM.gov MCP: Testing
 
-1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`).
+1,223 regression tests for the local 20-tool Python package (849 offline on every release, 374 live-gated with your own key), plus **488 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **282 tests for the attachment reader and job** (`tests/test_attachment_reader.py`, `tests/test_sam_attachments_*.py`).
 
 ## What is tested
 
 - **Local 20-tool package (`servers/sam-gov-mcp/`):** All 20 tools called through the MCP pipeline (`mcp.call_tool`), covering input checks (UEI, CAGE, NAICS, PSC, set-aside, business/SBA codes, date formats and spans, page limits), SAM.gov API quirks (`exclusionName`, `offset` page indexing, 400,000-record Contract Awards ceiling, HTTP 200 error bodies), reps & certs, SBA certification exit dates, credential redaction, and shared pacing.
-- **Hosted 7-tool Worker & Explorer (`deploy/sam-gov/`):** Opportunity search and summaries, the 6-year archive, attachment text, entity and exclusion search (close-name suggestions, SBA lapsed status, 1,000-record cap), answer caching, and nightly email alerts.
+- **Hosted 7-tool Worker & Explorer (`deploy/sam-gov/`):** Opportunity search and summaries, the 6-year archive, attachment text and search inside attachments, entity and exclusion search (close-name suggestions, SBA lapsed status, 1,000-record cap), answer caching, and nightly email alerts.
 
 Earlier October 2026 content audit results are in the [October 10, 2026 release record](../../docs/releases/2026-10-10-content-audit.md).
 
@@ -14,7 +14,7 @@ Earlier October 2026 content audit results are in the [October 10, 2026 release 
 Local Python package (from `servers/sam-gov-mcp`):
 
 ```sh
-uv run pytest                                                        # offline suite, no key needed (844 tests)
+uv run pytest                                                        # offline suite, no key needed (849 tests)
 SAM_LIVE_TESTS=1 SAM_API_KEY=your-key uv run pytest                  # add live tests (374 tests)
 SAM_LIVE_TESTS=1 SAM_API_KEY=your-key uv run pytest -m live_smoke    # small live anchor set (~10 calls)
 ```
@@ -27,6 +27,12 @@ npm test                       # offline Worker tests
 npm run contract               # verify tools-contract.json parity
 ```
 
+Attachment reader and job (from the repo root):
+
+```sh
+uv run --no-project --python 3.12 --with pytest --with pymupdf --with python-docx --with openpyxl --with olefile --with xlrd --with httpx --with starlette pytest -q tests/test_attachment_reader.py tests/test_sam_attachments_*.py
+```
+
 Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role gets about 10 requests a day, so a full live pass needs a federal or system-account key. See [tests/README.md](tests/README.md) and [tests/live_audit/README.md](tests/live_audit/README.md) for local suite details.
 
 ## Known limits
@@ -34,10 +40,105 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 - **Local key limits:** From 10 requests a day (non-federal, no SAM role) to 10,000 a day (federal system account). Keys expire every 90 days.
 - **Public REST APIs only (local):** OASIS+ and login-required transactional endpoints are not covered. Contract Awards paging stops at 400,000 records; history reaches back to FY1970 (volumes thin before 1980).
 - **Hosted edition coverage:** Active SAM.gov notices, a rolling 6-year archived history, 90 days of active public attachments (PDF, DOCX, XLSX, ZIP with OCR), and 6 years of tracked field, description, and version-to-version Silent Edits. External-portal attachments (such as PIEE/NECO/DIBBS) and Login.gov/CUI-restricted files are not included.
+- **Attachment text:** Checked boxes on scanned or flattened forms are not read, and OCR can misread figures; confirm both in the original file. Across notices a search word finds only itself, not its plural, and words that are never on one page leave a notice out, with a count.
 - **Entities and exclusions:** Hosted entity data is updated daily (through the previous US Eastern day). Public-display opt-outs are absent from SAM.gov's public files, so zero matches never proves an entity is unregistered or cleared. Active registration does not prove current SBA certification; check `certificationExitDate`.
 - **Source data gaps:** Notices can have blank descriptions, missing work locations, or deadlines without time zones. Estimated and award amounts in notices are not verified obligations; use USAspending for obligation totals.
 
 ## History
+
+### 2026-12-31 Agency Words, Deadlines and Shared Numbers (#696, #701, #704)
+
+- **Agency text matches whole words:** `Labor` returned laboratories and `State` the United States Government Publishing Office. Plurals, shortened words and joined abbreviations (`SOCOM` in USSOCOM) still match.
+
+| Agency text (latest versions, all dates) | Before | After |
+|---|---|---|
+| Labor | 56 | 8 |
+| State | 452 | 402 |
+| Engineer | 36 | 28 |
+| ANG | 212 | 150 |
+| VA, GSA, DHS, DOL, HHS, NIH, FAA, USDA, Army, ICE, NAVSEA, U.S. Coast Guard, Navy, Air Force, NAVFAC, USACE | same | same |
+
+- **Deadlines before the posted date:** `deadline_to` alone returned such notices (solicitations due by 2027-01-15: 1,391, now 1,213, the same as with `deadline_from`). Most are cancellations or updates posted after closing, so they are now left out by default like any other past deadline, in search, counts and attachment search. A newly posted notice whose deadline would fall in the near future with one year added is kept, as a mistyped year.
+- **Shared solicitation numbers:** some offices post a later notice under the same number with an ending such as `_1`, and `get_opportunity` opened the earlier one. It now opens the newest current notice and names the others. A number typed with its ending opens exactly that notice.
+
+Tests: 15 new (`agency-whole-words.test.ts` 4, `alerts.test.ts` 1, `notice-spellings.test.ts` 7, `search-attachments.test.ts` 1, `tools.test.ts` 2). Worker suite 488 passed.
+
+### 2026-12-31 Attachment Search Fixes (#691 to #694, #697 to #699)
+
+| What was wrong | Now |
+|---|---|
+| `36C24E27R0001` searched only a special notice with no files, though the justification under the same number has two files with the phrase (#691) | The latest version of every notice under the number is searched |
+| `36C25926Q0880`: of two versions posted in the same second, the one labeled latest has no attachments and the other has all nine, so `arresters` was found nowhere (#693) | Both are searched by number; by notice ID, a note names the other. 96 active numbers had such a pair in the file of 2026-12-29, and for 9 only the other version has text |
+| Words only the reader wrote, such as the line on top of a scanned page, matched hundreds of notices (#692) | They are not searched |
+| `C++` and `C#` were searched as the letter c, `.NET` as net, `50%` as 50 (#694) | Symbols that touch a word must be in the text |
+| Places after an unreadable page were off (#697) | Right in all 146 files affected: of 3,479 places sampled, 3,273 land on their word and 206 on the note of a page that is not shown |
+| `DOE` matched "does"; `OR` across notices was dropped without a note; files too long to be read whole were not named when a word was not found (#697) | Fixed, and each is said |
+| "speciﬁcations", "CO₂", phrases over a page break and words split at a line end were missed; `subcontract*` and `certif*` timed out across notices (#698) | Found; 318 and 403 ms |
+| `8(a)` and `A-10` matched without their punctuation (#698) | `"8(a)"` 1,626 notices, now 1,448; `"A-10"` 651, now 57 |
+| `675,008.12` was found in 2,675,008.12, and `250` in $250,000 (#698, #699) | `250` 1,163 notices, now 997; `000` 2,212, now 890; `2026` the same |
+
+- **Ranking:** with #698, of 87 test questions 73 keep the same first ten notices, 13 change one and 1 changes three.
+- **Separate check:** for 16 numbers and phrases, a separately written check of about 47,600 real pages agreed with the index every time.
+- **Speed:** 33 of 34 searches timed for #699 are no more than 5% slower than before; the other finds 91 more notices.
+- **A test that depended on the date:** two older tests began to fail on 2026-12-31 because their notices' archive date was that day. The date is moved.
+
+Tests: 71 new, 32 for the Worker (`search-attachments.test.ts`, `attachment-search.test.ts`) and 39 for the index and the query code (`test_sam_attachments_index.py`, `test_sam_across_notices_origin.py`).
+
+### 2026-12-31 RTF Text, Reading Notes and an Index Alarm (#679, #695, #703)
+
+- **RTF shown as codes:** four attachments stored on December 14, before RTF could be read, showed the file's own codes ("Is this requirem}{\rtlch\fcs1 ..."). The re-read kept them, because the new text "lacks 1512 of 1760 words" of the old. Raw codes no longer count as wording.
+
+| File | Stored codes (characters) | Text |
+|---|---|---|
+| Vendor questions | 142,813 | 33,311 |
+| Attachment 11 | 327,576 | 3,989 |
+| SF 330 | 954,879 | 27,783 |
+| GSA 527 | 371,491 | 4,207 |
+
+- **RTF reader:** text boxes are read in their place, which adds missing field labels on the SF 330 and GSA 527, and an emoji or a two-byte code page no longer breaks the file.
+- **Descriptions:** `get_opportunity` and `get_data_status` say that pages read by OCR are labeled and that checked boxes on scanned or flattened forms are not read.
+- **Alarm:** the health check reports the attachment search index when it is more than 24 hours behind the job's last run with notices still to index, or is not being served.
+
+Tests: 18 new (`test_attachment_reader.py` 12, `test_sam_attachments_reread.py` 4, `test_origin_copy_health.py` 2).
+
+### 2026-12-30 Search Inside Attachments (#684, #686 to #690)
+
+A new tool, `search_attachments`, searches inside one notice's attachments, or across those of every notice that passes the filters of `search_opportunities`.
+
+- **One notice:** each word or quoted phrase is looked for separately, with its file, page, sheet or slide and the place to read on. Words found nowhere, and files that were not searched, are named.
+- **Across notices:** one result per notice, best match first. Wording that many notices share weighs less, and notices that match only in a clause or file already listed come last, marked `repeat`. Notices whose words are never on one page are left out and counted.
+- **When it cannot answer,** it says so, gives no count, and the answer is not cached.
+- **Measured** on 11,430 notices and 54,228 files, on a desktop computer: 76 questions across notices took a median of 118 ms; 20 questions inside one notice, with up to 661 attachments, a median of 146 ms and at most 656 ms. Ordinary notice searches kept their speed beside attachment searches running without a pause.
+- **Found right after launch (#689):** a search with archived notices among its results returned an error. A test now sends 33 searches through the real query code.
+
+Tests: 53 new, 39 for the Worker (`attachment-search.test.ts` 20, `search-attachments.test.ts` 19) and 14 in Python. Worker suite 441 passed.
+
+### 2026-12-30 Stored Attachment Text Corrected and Read Again (#677, #680, #681, #682, #685)
+
+- **Notes (#677):** an answer says how many pages were read from images, that a form's checkboxes are listed but not which are checked (SF 30, SF 1449, DD 254), and which rows and sheets of a long workbook were left out. On all 53,399 stored files, 6,639 get the first note, 6,237 the second and 252 the third. 31 more pages of coded letters ("5HPRYH" for "Remove") are hidden. All other text is identical.
+- **Corrections without a download (#680):** joined letters (1,612 files), symbol-font bullets and boxes (1,961), words split at a line end (818), labels on fully scanned files (2,466) and other faults, 6,725 files in all. A second pass changes nothing, and undoing it restores every text byte for byte.
+- **Word and Excel (#681) and PDF (#685) files read again:** 12,318 Word, Excel and RTF files, then 4,899 distinct PDFs that are amendments or have gaps, are queued for the new reader, newest posted first. The PDF pass finished with all 4,901 distinct files read; 15 kept their older text and 55 could no longer be downloaded. The older text stays when the new reading fails, is empty, or lacks a sheet or more than 2% of the older words.
+- **Lost sheets (#682):** in the first 2,833 files, 3 long workbooks lost whole sheets because the first one filled the length limit. Sheets now share the limit, and the three were repaired from the files kept (now 10, 10 and 16 sheets).
+- **Checked on 409 real PDFs:** the 259 without scanned pages lost no wording except an "Adobe Reader" message, and the 150 with them differ by under 0.5% of the words in every file.
+
+Tests: 95 new, 17 for the Worker (`attachment-notes.test.ts`) and 78 in Python.
+
+### 2026-12-30 One Attachment Reader and Job Limits (#676, #678)
+
+- **The reader:** one module for SAM.gov and Grants.gov. For SAM.gov it reads Word text boxes, nested tables and tracked insertions in their places, keeps blank Excel cells so that values stay under their headings, shows live PDF checkboxes, and reads pages of coded letters by OCR. Each file is read under a time and memory limit, and a failed reading is never shown as complete.
+- **The job:** replaced text is kept for 30 days and can be put back, unfinished notices go before re-reads, and repeated throttling pauses only the re-reads.
+- **Checked:** a trial on 1,182 public attachments found four reader bugs, all fixed.
+
+Tests: 107 new, 91 for the reader and 16 for the job's queue.
+
+### 2026-12-30 Outside Test: Keyword Exclusion and Undashed Numbers (#675)
+
+- **Minus and NOT:** `cybersecurity -hardware` gave 2,765 notices, the same as `cybersecurity hardware`. The word is now left out (6,208 of 8,973), in search and counts alike. A dash inside a term (`52.212-2`, `follow-on`) is still part of it.
+- **Numbers without dashes:** `get_opportunity` did not find `W912CN27QA011`, filed as `W912CN-27-Q-A011`. It does now.
+- **Notes:** active-only answers say how many matching notices are past their archive date; `search_entities` says in its notes when a count stopped at 1,000; an exclusion that differs only by a company suffix is described as that.
+- **Checked:** of 573 other calls on the same data, 378 are identical, 193 differ only by the archive-date note and 2 only by the 1,000 note.
+
+Tests: 6 new (`outside-test-round1.test.ts`), covering every item, which fail on the old code. Worker suite 385 passed.
 
 ### 2026-12-26 Change History Shows Only the Changed Words
 
