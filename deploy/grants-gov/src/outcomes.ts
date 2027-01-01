@@ -1,6 +1,7 @@
 // What the tool-call log says about how a Grants.gov call went, beyond the result
 // every hosted server logs: which filters it used, by name; which kinds of note the
-// answer carried; and about how many opportunities matched. Only words from the fixed
+// answer carried; about how many opportunities matched; and whether get_grant gave an
+// attachment's text. Only words from the fixed
 // lists here and in notes.ts can come out: never a value someone sent, never anything
 // from an answer. The privacy notice (public-docs.ts) says what is kept.
 //
@@ -52,6 +53,17 @@ function unavailable(result: Record<string, any>): string[] {
   return ["attachments_not_loaded", "attachments_unavailable", "attachments_updating", "attachment_search_unavailable"].filter(known => known === code);
 }
 
+/** Whether get_grant gave an attachment's text: "read" from its start, "more" from further in. */
+export const ATTACHMENT_READS = ["read", "more"] as const;
+
+/** Taken from the answer, not the settings sent: a refused read, a file with no text, an offset past the end
+ * and a number that several records share all name an attachment and give none of its text, so none counts as a read. */
+function attachmentRead(call: Record<string, any>, data: Record<string, any> | null): typeof ATTACHMENT_READS[number] | null {
+  const given = call.params?.name === "get_grant" ? data?.attachment_text : null;
+  if (!isObject(given) || typeof given.text !== "string" || !given.text) return null;
+  return typeof given.offset === "number" && given.offset > 0 ? "more" : "read";
+}
+
 /** The label for one tools/call and its answer, or null for any other message. */
 export function outcome(request: string, answer: string): string | null {
   const call = parsed(request);
@@ -64,6 +76,8 @@ export function outcome(request: string, answer: string): string | null {
   if (filters) parts.push(`filters=${filters.join(",") || "none"}`);
   const notes = data ? [...new Set(notesIn(data).map(noteCode))].sort() : isObject(result) && result.isError === true ? unavailable(result) : [];
   if (notes.length) parts.push(`notes=${notes.join(",")}`);
+  const read = attachmentRead(call, data);
+  if (read) parts.push(`attachment=${read}`);
   return parts.join(";") || null;
 }
 

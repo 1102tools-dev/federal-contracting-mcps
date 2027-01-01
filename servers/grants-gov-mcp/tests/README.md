@@ -1,6 +1,6 @@
 # Test suite map
 
-552 tests, all offline: 269 for the hosted Worker, 149 for the daily loader and
+553 tests, all offline: 270 for the hosted Worker, 149 for the daily loader and
 134 for the attachments job.
 This server is hosted only, so its tests live beside the code they cover and
 not in this folder. [../testing.md](../testing.md) explains how to run them.
@@ -17,7 +17,7 @@ not in this folder. [../testing.md](../testing.md) explains how to run them.
 | `deploy/grants-gov/test/later-parts.test.ts` | Later parts of a long attachment: what they carry and what they leave out | 8 |
 | `deploy/grants-gov/test/keywords.test.ts` | What keywords match: plurals, words for one subject, compound spellings, slashed terms and numerals, filler words and questions, pasted titles, symbols and odd input, request wordings, form and section numbers, on both kinds of index (round 1, items 3 to 6; round 2, items 1 to 3, 6, 7 and 9; rounds 3 and 4) | 52 |
 | `deploy/grants-gov/test/origin.test.ts` | Production: which side answers, `/health`, the exact limits, the daily swap, and cached answers at midnight (round 1, item 12) | 24 |
-| `deploy/grants-gov/test/outcomes.test.ts` | What the call log keeps: every note has a code, filters by name only, a rough count, and nothing typed or answered | 7 |
+| `deploy/grants-gov/test/outcomes.test.ts` | What the call log keeps: every note has a code, filters by name only, a rough count, attachment reads, and nothing typed or answered | 8 |
 | `deploy/grants-gov/test/round4b.test.ts` | First outside test: dashes and symbols in keywords, forecasts in close-date windows, placeholder ceilings, and summary values taken back by search | 14 |
 | `deploy/grants-gov/test/round5.test.ts` | Second outside test: attachments that cannot be reached, placeholder amounts in filters, dropped symbols, date errors | 12 |
 | `deploy/grants-gov/test/round6.test.ts` | Third outside test: words left out and counts by word in one opportunity, shared numbers, refused offsets, year limits | 8 |

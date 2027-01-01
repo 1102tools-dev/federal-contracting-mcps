@@ -9,7 +9,7 @@ import {resetDataVersions, resetOriginProbes} from "../../shared/edge.ts";
 import index from "../src/index.ts";
 import {keywordQuery} from "../src/keywords.ts";
 import {NOTES, UNLABELED, note, noteCode} from "../src/notes.ts";
-import {FILTERS, SCOPE_HEADER, SIZES, outcome} from "../src/outcomes.ts";
+import {ATTACHMENT_READS, FILTERS, SCOPE_HEADER, SIZES, outcome} from "../src/outcomes.ts";
 import {publicDocs} from "../src/public-docs.ts";
 import {TOOLS} from "../src/tools.ts";
 import worker, {callTool} from "../src/worker.ts";
@@ -161,6 +161,34 @@ test("the label: a rough count, filters by name, and note codes, each only where
   assert.equal(outcome(request("search_grants", ["keywords"]), "not json"), "filters=none");
 });
 
+test("the label says when get_grant gave an attachment's text, and whether from its start or further in", async () => {
+  const env = {DB: d1(fullDatabase()), ...SOURCES[0]} as any;
+  const label = async (name: string, args: object) => outcome(request(name, args), JSON.stringify({result: await callTool(name, args as any, env)}));
+  const read = async (args: object) => (await label("get_grant", {opportunity_id: 101, ...args}))?.match(/(?:^|;)(attachment=.*)$/)?.[1];
+  assert.equal(await read({attachment_index: 0}), "attachment=read");
+  assert.equal(await read({attachment_index: 0, attachment_offset: 0, attachment_max_chars: 1000}), "attachment=read");
+  assert.equal(await read({attachment_filename: "SF424B.pdf"}), "attachment=read");
+  assert.equal(await read({attachment_index: 0, attachment_offset: 100}), "attachment=more");
+  assert.equal(await read({attachment_filename: "SF424B.pdf", attachment_offset: 5}), "attachment=more");
+  // It comes last, after the parts there were before it.
+  assert.match((await label("get_grant", {opportunity_id: 101, attachment_index: 0, attachment_offset: 100}))!, /^notes=[a-z_,]+;attachment=more$/);
+  // Nothing read: a plain lookup, blank settings, a file with no text, past the end, a shared number, refusals.
+  for (const args of [{}, {attachment_index: null, attachment_filename: null}, {attachment_filename: ""}, {attachment_index: 2}, {attachment_index: 1, attachment_offset: 90_000},
+    {attachment_index: 99}, {attachment_filename: "Zyxwort"}, {attachment_index: 0, attachment_offset: -1}, {attachment_offset: 100}]) assert.equal(await read(args), undefined, JSON.stringify(args));
+  assert.doesNotMatch((await label("get_grant", {opportunity_number: "SAME-1", attachment_index: 0}))!, /attachment=/);
+  for (const source of SOURCES.slice(-3)) {
+    const {isError, content} = await callTool("get_grant", {opportunity_id: 101, attachment_index: 0}, {...env, ATTACHMENTS_DB: undefined, ...source}) as any;
+    assert.equal(isError, true);
+    assert.doesNotMatch(outcome(request("get_grant", {opportunity_id: 101, attachment_index: 0}), JSON.stringify({result: {isError, content}}))!, /attachment=/);
+  }
+  // No other tool has it, whatever it was sent or answered.
+  for (const [name, args] of CALLS) if (name !== "get_grant") assert.doesNotMatch(await label(name, args) ?? "", /attachment=/, name);
+  const given = {attachment_text: {name: "Zyxwort", offset: 8675309, text: "Zyxwort"}, notes: []};
+  for (const {name} of TOOLS) assert.equal(outcome(request(name, {attachment_index: 0, attachment_offset: 8675309}), answer(given)),
+    name === "get_grant" ? "attachment=more" : Object.hasOwn(FILTERS, name) ? "filters=none" : null, name);
+  for (const attachment_text of [null, "Zyxwort", [], {}, {text: null, reason: "image"}, {text: "", offset: 9}]) assert.equal(outcome(request("get_grant", {opportunity_id: 1}), answer({attachment_text})), null);
+});
+
 /** Runs calls through the production Worker over an origin server with this database; returns the log lines. */
 async function logged(calls: [string, unknown][], options: {up?: boolean; cache?: boolean; headers?: Record<string, string>; extra?: Record<string, string>} = {}) {
   const lines: any[] = [];
@@ -206,7 +234,7 @@ test("the log line has the label whichever side answers, on a kept answer too, a
 });
 
 test("nothing typed and nothing from an answer is ever logged: every word of the label is from a fixed list", async () => {
-  const typed = ["Zyxwort", "8675309", "2027-03-14", "19.471"];
+  const typed = ["Zyxwort", "8675309", "2027-03-14", "19.471", "SF424B"];
   const calls: [string, unknown][] = [
     ...CALLS,
     ["search_grants", {keywords: 'Zyxwort -"Zyxwort" the Zyx*wort', agency: "Zyxwort", posted_from: "2027-03-14", closing_to: "2027-03-14", min_award_ceiling: 8675309, assistance_listing: "19.471"}],
@@ -215,11 +243,12 @@ test("nothing typed and nothing from an answer is ever logged: every word of the
     ["summarize_grants", {group_by: "Zyxwort", keywords: "Zyxwort"}], ["summarize_grants", {group_by: "agency", agency: "Zyxwort"}],
     ["search_attachments", {keywords: 'Zyxwort -"Zyxwort"', agency: "Zyxwort"}], ["search_attachments", {keywords: "telehealth", Zyxwort: "Zyxwort"}], ["search_attachments", {keywords: "Zyxwort 8675309", opportunity_id: 102}], ["search_attachments", {keywords: "Zyxwort", opportunity_number: "Zyxwort"}],
     ["get_grant", {opportunity_id: 101, attachment_filename: "Zyxwort"}], ["get_grant", {opportunity_id: 101, attachment_index: 8675309}],
+    ["get_grant", {opportunity_id: 101, attachment_index: 0, attachment_max_chars: 1234}], ["get_grant", {opportunity_id: 101, attachment_filename: "SF424B.pdf", attachment_offset: 7}],
     ["get_grant", {opportunity_number: "Zyxwort"}], ["get_grant", {opportunity_id: 8675309}], ["get_data_status", {Zyxwort: 1}], ["Zyxwort", {keywords: "Zyxwort"}],
   ];
   const {lines, all} = await logged(calls);
   assert.equal(lines.length, calls.length);
-  const words = {size: SIZES as readonly string[], filters: [...FILTERS.search_grants, ...FILTERS.search_attachments, "none"], notes: [...Object.keys(NOTES), UNLABELED]};
+  const words = {size: SIZES as readonly string[], filters: [...FILTERS.search_grants, ...FILTERS.search_attachments, "none"], notes: [...Object.keys(NOTES), UNLABELED], attachment: ATTACHMENT_READS as readonly string[]};
   for (const {scope} of lines) {
     for (const part of scope?.split(";") ?? []) {
       const [kind, list] = part.split("=");
@@ -227,6 +256,7 @@ test("nothing typed and nothing from an answer is ever logged: every word of the
     }
   }
   assert.ok(lines.some(line => line.scope?.includes("agency_not_matched")));
+  for (const read of ATTACHMENT_READS) assert.ok(lines.some(line => line.tool === "get_grant" && line.scope?.endsWith(`;attachment=${read}`)), read);
   // The rest of the record too, apart from the request's random ID and the times.
   const kept = JSON.stringify(all.map(({rid, ms, origin_ms, server_ms, ...line}) => line));
   for (const text of typed) assert.ok(!kept.includes(text), text);
@@ -236,4 +266,5 @@ test("nothing typed and nothing from an answer is ever logged: every word of the
 
 test("the privacy notice says these labels are kept, and never what was entered", () => {
   assert.ok(publicDocs["/privacy"].includes("roughly how many results it found, which filters were used (by name, such as agency, never what was entered), which standard notes the answer carried"));
+  assert.ok(publicDocs["/privacy"].includes("whether it opened an attachment's text (from the start or further in, never which attachment)"));
 });
