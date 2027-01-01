@@ -20,11 +20,14 @@ User=origin
 Group=origin
 WorkingDirectory=/var/lib/grants-gov-copy/attachments
 # update.sh keeps the script, and the three it imports (attachment_reader.py, sam-attachments-sync.py for
-# R2 and the kept originals, load_grants_gov.py for the search index's tokenizer), at main in /opt/mcp-origin/sync. It builds a new
+# R2 and the kept originals, load_grants_gov.py for the search index's tokenizer and D1), at main in /opt/mcp-origin/sync. It builds a new
 # file beside the live one and renames it into place, so a run that fails or is killed leaves the served
 # file as it was, and the next one goes on from where it stopped. The libraries are those of
 # sam-attachments-sync.service, in a cache of this job's own. Exit 3: status.json says ok:false.
-ExecStart=/usr/local/bin/uv run --no-project --with pymupdf --with python-docx --with openpyxl --with olefile --with xlrd --with httpx python3 /opt/mcp-origin/sync/grants-gov-attachments-sync.py --db /var/lib/grants-gov-copy/db/grants-gov.sqlite --credentials %d/cloudflare
+# The D1 token (the one grants-gov-sync uses) is for the last step, which writes what changed to the copy the
+# Worker searches. Exit 4: only that step failed; the next run catches up, and d1-status.json says why.
+EnvironmentFile=-/etc/sam-history/d1.env
+ExecStart=/usr/local/bin/uv run --no-project --with pymupdf --with python-docx --with openpyxl --with olefile --with xlrd --with httpx python3 /opt/mcp-origin/sync/grants-gov-attachments-sync.py --db /var/lib/grants-gov-copy/db/grants-gov.sqlite --credentials %d/cloudflare --d1
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=grants-gov-attachments-sync
@@ -47,7 +50,7 @@ Environment=HOME=/var/cache/grants-gov-attachments
 Environment=ATTACHMENT_ORIGINALS_DIR=/mnt/fast/attachment-originals/grants-gov
 Environment=ATTACHMENT_ORIGINALS_CAP_GB=10
 # The files this job opens were written by others. It can write to its own folders and nothing else, sees no
-# other service's data or code, no home folder and no container socket, and of the credentials only this one.
+# other service's data or code, no home folder and no container socket, and of the credentials only Cloudflare's: this one and the D1 token above.
 CacheDirectory=grants-gov-attachments
 LoadCredential=cloudflare:/var/lib/sam-attachments/.env
 ProtectSystem=strict

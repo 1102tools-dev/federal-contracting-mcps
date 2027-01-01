@@ -10,6 +10,8 @@ on:
     paths:
       - 'deploy/origin/**'
       - 'scripts/load_grants_gov.py'
+      - 'deploy/grants-gov/attachments-schema.sql'
+      - 'deploy/grants-gov/wrangler.jsonc'
       - 'tests/test_grants_gov_attachments.py'
       - '.github/workflows/origin-config-checks.yml'
   push:
@@ -17,6 +19,8 @@ on:
     paths:
       - 'deploy/origin/**'
       - 'scripts/load_grants_gov.py'
+      - 'deploy/grants-gov/attachments-schema.sql'
+      - 'deploy/grants-gov/wrangler.jsonc'
       - 'tests/test_grants_gov_attachments.py'
       - '.github/workflows/origin-config-checks.yml'
 

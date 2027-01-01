@@ -167,6 +167,33 @@ def test_grants_gov_attachments_job_failed_or_stopped(tmp_path: Path) -> None:
     assert ch.area("unit grants-gov-attachments-copy-check.service failed")[0] == "Grants.gov attachments backup"
 
 
+def test_grants_gov_attachments_d1_backup_behind_or_not_updated(tmp_path: Path) -> None:
+    now = dt.datetime(2026, 12, 31, 12, tzinfo=dt.timezone.utc)
+    folder = tmp_path / "grants-gov-copy"
+    path, status = folder / "db" / "grants-gov-attachments.sqlite", folder / "attachments" / "d1-status.json"
+    for one in (path, status):
+        one.parent.mkdir(parents=True)
+    (status.parent / "status.json").write_text(json.dumps({"ok": True, "last_ok_at": "2026-12-31T11:00:00Z"}))
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    con.execute("INSERT INTO meta VALUES ('last_run_at', '2026-12-31T11:00:00Z')")
+    con.commit()
+    con.close()
+    assert ch.grants_gov_attachments_problems(tmp_path, now) == []  # D1 not set up yet
+    for note, problems in (
+            ({"ok": True, "last_run_at": "2026-12-31T11:00:00Z"}, []),
+            ({"ok": True, "last_run_at": "2026-12-30T11:00:00Z"}, []),
+            ({"ok": False, "last_run_at": "2026-12-30T11:00:00Z", "why": "D1Error: HTTP 503"}, ["last update failed: D1Error: HTTP 503"]),
+            ({"ok": False, "last_run_at": "2026-12-29T11:00:00Z", "why": "D1Error: HTTP 503"}, ["holds the texts read 2026-12-29T11:00:00Z, 48 hours behind this server's file"]),
+            ({"ok": False, "last_run_at": None, "why": "Refused"}, ["never matched this server's file"]),
+            ({"ok": True, "last_run_at": "soon"}, ["status unreadable (ValueError)"])):
+        status.write_text(json.dumps(note))
+        assert ch.grants_gov_attachments_problems(tmp_path, now) == [f"grants-gov-attachments D1 backup: {problem}" for problem in problems]
+    assert ch.area("grants-gov-attachments D1 backup: holds")[0] == "Grants.gov attachments backup"
+    path.write_bytes(b"not a database, long enough to be read as one" * 20)
+    assert ch.grants_gov_attachments_problems(tmp_path, now) == ["grants-gov-attachments: served file unreadable (DatabaseError)"]
+
+
 def test_decide_alerts_on_new_problems_reminds_and_clears_quietly() -> None:
     p = ["usaspending-copy: data from 2026-12-10, 8.0 days old"]
     assert ch.decide(p, {}, NOW) == "alert"
