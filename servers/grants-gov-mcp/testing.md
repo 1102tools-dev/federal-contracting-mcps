@@ -1,6 +1,6 @@
 # Grants.gov MCP: Testing
 
-552 regression tests run offline: 269 for the hosted Worker (`deploy/grants-gov/test`), 149 for the daily loader (`tests/test_grants_gov_loader.py`) and 134 for the attachments job (`tests/test_grants_gov_attachments.py`). This server is hosted only, so there is no Python package to test. [tests/README.md](tests/README.md) says what each file covers.
+553 regression tests run offline: 270 for the hosted Worker (`deploy/grants-gov/test`), 149 for the daily loader (`tests/test_grants_gov_loader.py`) and 134 for the attachments job (`tests/test_grants_gov_attachments.py`). This server is hosted only, so there is no Python package to test. [tests/README.md](tests/README.md) says what each file covers.
 
 ## What is tested
 
@@ -11,7 +11,7 @@
 - **Answers that say what is missing.** Texts the file cuts off, contact fields it leaves out, filters that drop records, and an old file.
 - **Attachments.** The list and text of each opportunity's attachments, paging to the last character, search with snippets, several words in one opportunity, filters, exact symbols and codes, one file attached to many opportunities, and what is said before any are loaded, when they cannot be read, and when they cannot be searched.
 - **The hosted service.** Both MCP protocol versions, limits, cached answers and their midnight limit, and what happens when a database cannot be read.
-- **What the call log keeps.** Filter names, note codes and a rough count from fixed lists; a test sends marked values through every tool and checks that none reach the log.
+- **What the call log keeps.** Filter names, note codes, a rough count and whether an attachment's text was opened, all from fixed lists; a test sends marked values through every tool and checks that none reach the log.
 - **The loader.** Reading the daily file, refusing a bad one or one whose format changed in any stored field, and swapping it in whole.
 - **The attachments job.** Which files are new or changed, the text of each file type, which announcement is newest, pages followed instead of files, and going on after a failed or stopped run.
 
@@ -53,6 +53,13 @@ uv run --no-project --python 3.12 --with pytest --with pymupdf --with python-doc
 - The loader accepts a file that is missing exactly half the forecasts, agency codes written with dots, and a renamed field on a first load, when there is no earlier data to compare with.
 
 ## History
+
+### 2027-01-01 Attachment Reads in the Call Log
+
+- **Attachment reads are counted:** a `get_grant` call that gave an attachment's text had the same label in the call log as one that gave only the record. The label now ends in `attachment=read` for text from the start, or `attachment=more` for a later part.
+- **Taken from the answer:** a refused read, a file with no text, an offset past the end and a number shared by several records are not counted as reads.
+- **Nothing else changed:** labels of other tools and of plain lookups are the same, and so are all answers. The privacy notice says this is kept, and never which attachment.
+- **Verification:** 1 new test in `outcomes.test.ts`, and the test that sends marked values now covers attachment reads. Worker 270 passed, loader 149 passed, shared edge 86 passed.
 
 ### 2026-12-31 Attachment Search: Exact Text (#700, #702)
 

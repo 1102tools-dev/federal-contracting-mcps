@@ -141,8 +141,9 @@ test("privacy notice keeps the Acquisition.gov notice's promises", () => {
 test("the terms, README and data status carry the notice the Grants.gov API terms ask for", async () => {
   const notice = "This product uses the Grants.gov API but is not endorsed or certified by the U.S. Department of Health and Human Services.";
   assert.ok(publicDocs["/terms"].includes(notice));
-  // The day this wording and the privacy notice's went live.
-  for (const page of ["/terms", "/privacy"]) assert.match(publicDocs[page], /^[^\n]*\nEffective December 30, 2026\n/);
+  // The days this wording and the privacy notice's went live.
+  assert.match(publicDocs["/terms"], /^[^\n]*\nEffective December 30, 2026\n/);
+  assert.match(publicDocs["/privacy"], /^[^\n]*\nEffective January 1, 2027\n/);
   assert.ok(read("../../../servers/grants-gov-mcp/readme.md").includes(notice));
   assert.ok(read("../src/tools.ts").includes(notice));
 });

@@ -130,5 +130,5 @@ test("a later part is the same read from R2, and for a closed opportunity whose 
 test("the description says so, and the log counts the note", async () => {
   assert.ok(TOOLS.find(({name}) => name === "get_grant")!.description.includes("the answer gives the attachment_offset of the next one. Parts after the first leave out the rest of the opportunity's record. Attachments are read"));
   const args = {opportunity_id: 101, attachment_index: 0, attachment_offset: 500};
-  assert.equal(outcome(JSON.stringify({method: "tools/call", params: {name: "get_grant", arguments: args}}), JSON.stringify({result: await call(args)})), "notes=attachment_more_text,record_left_out");
+  assert.equal(outcome(JSON.stringify({method: "tools/call", params: {name: "get_grant", arguments: args}}), JSON.stringify({result: await call(args)})), "notes=attachment_more_text,record_left_out;attachment=more");
 });
