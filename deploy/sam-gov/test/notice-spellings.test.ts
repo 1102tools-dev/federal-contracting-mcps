@@ -9,10 +9,11 @@ import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {DatabaseSync} from "node:sqlite";
 import {test} from "node:test";
+import {gzipSync} from "node:zlib";
 import worker from "../src/index.ts";
 import {resetAgencyNameMemo} from "../src/agency-suggest.ts";
 import {keywordSuggestions, KEYWORD_VARIANTS} from "../src/keyword-variants.ts";
-import {canonicalDepartment, expandAgencyTerms, searchOpportunities, solicitationNumberForms, summarizeOpportunities, type Database} from "../src/tools.ts";
+import {canonicalDepartment, expandAgencyTerms, getOpportunity, searchOpportunities, solicitationNumberForms, summarizeOpportunities, type Database} from "../src/tools.ts";
 
 const schema = readFileSync(new URL("../schema.sql", import.meta.url), "utf8");
 const historySchema = readFileSync(new URL("../history-schema.sql", import.meta.url), "utf8");
@@ -97,6 +98,104 @@ test("a solicitation number typed without dashes finds the notice filed with the
   const counted: any = await summarizeOpportunities(act, {group_by: "notice_type", keywords: "N0024427Q0019"}, NOW, hist);
   assert.equal(counted.total_matches, 1);
 });
+
+// ---------- a solicitation number shared by notices with an ending such as _1 ----------
+
+const SHARED = /share this solicitation number, counting those with an ending such as _1/;
+const NUMBER = "36C24626B0041";
+const first = activeNotice(1, {solicitation_number: NUMBER, notice_type: "Presolicitation", posted_at: "2026-10-23 07:48:06", posted_date: "2026-10-23"});
+const second = activeNotice(2, {solicitation_number: `${NUMBER}_1`, posted_at: "2026-12-18 11:35:14", posted_date: "2026-12-18"});
+const shared = (res: any): string[] => res.notes.filter((n: string) => SHARED.test(n));
+
+test("get_opportunity opens the newest notice that shares a solicitation number, and names the others", async () => {
+  const {act, hist} = fixture([first, second]);
+  const note = `2 notices share this solicitation number, counting those with an ending such as _1; this is the newest. The other is ${NUMBER} (Presolicitation, posted 2026-10-23, notice_id ${id(1)}). Pass its notice_id to open it.`;
+  for (const history of [undefined, hist]) {
+    for (const solicitation_number of [NUMBER, NUMBER.toLowerCase(), "36C246-26-B-0041"]) {
+      const res: any = await getOpportunity(act, {solicitation_number}, NOW, history);
+      assert.deepEqual([res.notice_id, shared(res)], [id(2), [note]], solicitation_number);
+      assert.deepEqual(res.related_notices.map((r: any) => [r.notice_id, r.solicitation_number]), [[id(1), NUMBER]]);
+      assert.equal(res.same_second_versions, undefined);
+    }
+    // Typed with its ending, exactly that one.
+    const exact: any = await getOpportunity(act, {solicitation_number: `${NUMBER}_1`}, NOW, history);
+    assert.deepEqual([exact.notice_id, shared(exact)], [id(2), [note.replace("this is the newest", "this one has the number as typed")]]);
+    // By notice_id nothing changes.
+    for (const n of [1, 2]) {
+      const byId: any = await getOpportunity(act, {notice_id: id(n)}, NOW, history);
+      assert.deepEqual([byId.notice_id, shared(byId), byId.related_notices], [id(n), [], []]);
+    }
+    // An ending no notice has finds nothing.
+    assert.equal((await getOpportunity(act, {solicitation_number: `${NUMBER}_2`}, NOW, history) as any).found, false);
+  }
+});
+
+test("a number typed with its ending opens that notice though a newer one shares the number", async () => {
+  const {act, hist} = fixture([first, second, activeNotice(3, {solicitation_number: `${NUMBER}_0002`, posted_at: "2026-12-20 08:00:00"})]);
+  const exact: any = await getOpportunity(act, {solicitation_number: `${NUMBER}_1`}, NOW, hist);
+  assert.equal(exact.notice_id, id(2));
+  assert.match(shared(exact)[0], new RegExp(`^3 notices share .*; this one has the number as typed\\. The others are ${NUMBER}_0002 \\(.*\\) and ${NUMBER} \\(.*\\)\\. Pass a notice_id to open one\\.$`));
+  assert.equal((await getOpportunity(act, {solicitation_number: NUMBER}, NOW, hist) as any).notice_id, id(3));
+});
+
+test("a solicitation number no other notice shares gets no note, nor one shared without an ending", async () => {
+  const {act, hist} = fixture([first, activeNotice(4, {solicitation_number: "36C24626B0099"}), activeNotice(5, {solicitation_number: "36C24626B0099", notice_type: "Award Notice"}),
+    activeNotice(6, {solicitation_number: "27"}), activeNotice(7, {solicitation_number: "27_01"}), activeNotice(8, {solicitation_number: "36C24626B0098_1"})]);
+  for (const [number, opened] of [[NUMBER, 1], ["36C24626B0099", 4], ["27", 6], ["27_01", 7], ["36C24626B0098", 8]] as [string, number][]) {
+    for (const history of [undefined, hist]) {
+      const res: any = await getOpportunity(act, {solicitation_number: number}, NOW, history);
+      assert.deepEqual([res.notice_id, shared(res)], [id(opened), []], number);
+    }
+  }
+});
+
+test("a number filed with dashes and without: the one typed opens, and the other is listed under its own number, with no note", async () => {
+  const {act, hist} = fixture([activeNotice(1, {solicitation_number: "N00244-27-Q-0019"}), activeNotice(2, {solicitation_number: "N0024427Q0019", posted_at: "2026-12-18 09:00:00"})]);
+  for (const history of [undefined, hist]) {
+    const res: any = await getOpportunity(act, {solicitation_number: "N00244-27-Q-0019"}, NOW, history);
+    assert.deepEqual([res.notice_id, shared(res), res.related_notices.map((r: any) => r.solicitation_number)], [id(1), [], ["N0024427Q0019"]]);
+  }
+});
+
+test("a shared number: a solicitation comes before a newer award notice, and the note says so", async () => {
+  const {act, hist} = fixture([second, {...first, notice_type: "Award Notice", posted_at: "2026-12-20 09:00:00"}]);
+  const res: any = await getOpportunity(act, {solicitation_number: NUMBER}, NOW, hist);
+  assert.equal(res.notice_id, id(2));
+  assert.match(shared(res)[0], /; this is the newest, not counting award notices and justifications\. The other is 36C24626B0041 \(Award Notice, posted 2026-12-20/);
+});
+
+test("a shared number: an active notice comes before an archived one, whichever is newer", async () => {
+  const old = (number: string, posted_at: string) => archivedNotice(1, {solicitation_number: number, posted_at, posted_date: posted_at.slice(0, 10)});
+  // The newest is archived.
+  const newer = fixture([first], [old(`${NUMBER}_1`, "2026-11-20 09:00:00")]);
+  const active: any = await getOpportunity(newer.act, {solicitation_number: NUMBER}, NOW, newer.hist);
+  assert.deepEqual([active.notice_id, active.archived], [id(1), undefined]);
+  assert.match(shared(active)[0], new RegExp(`; this is the newest, not counting archived notices\\. The other is ${NUMBER}_1 \\(Sources Sought, posted 2026-11-20, archived, notice_id ${id(1001)}\\)`));
+  // The archived one by its own number: it, with the active one named.
+  const exact: any = await getOpportunity(newer.act, {solicitation_number: `${NUMBER}_1`}, NOW, newer.hist);
+  assert.deepEqual([exact.notice_id, exact.archived, exact.related_notices.map((r: any) => r.notice_id)], [id(1001), true, [id(1)]]);
+  assert.match(shared(exact)[0], /; this one has the number as typed\. The other is 36C24626B0041 \(Presolicitation, posted 2026-10-23, notice_id/);
+  // The number as typed is archived, and the live notice has the ending.
+  const older = fixture([second], [old(NUMBER, "2026-09-01 09:00:00")]);
+  const live: any = await getOpportunity(older.act, {solicitation_number: NUMBER}, NOW, older.hist);
+  assert.deepEqual([live.notice_id, live.archived, live.related_notices.map((r: any) => [r.notice_id, r.archived])], [id(2), undefined, [[id(1001), true]]]);
+  assert.match(shared(live)[0], /; this is the newest\. The other is 36C24626B0041 \(Sources Sought, posted 2026-09-01, archived, notice_id/);
+  // Both archived.
+  const both = fixture([], [old(NUMBER, "2025-09-01 09:00:00"), {...old(`${NUMBER}_1`, "2025-10-01 09:00:00"), notice_id: id(1002)}]);
+  const gone: any = await getOpportunity(both.act, {solicitation_number: NUMBER}, NOW, both.hist);
+  assert.deepEqual([gone.notice_id, gone.archived], [id(1002), true]);
+  assert.match(shared(gone)[0], /; this is the newest\. The other is/);
+});
+
+test("the shared-number note comes with attachment text too", async () => {
+  const {act, hist} = fixture([first, second]);
+  const bucket: any = {get: async (key: string) => key.includes(id(2)) ? {body: new Blob([gzipSync(JSON.stringify(BUNDLE))]).stream()} : null};
+  for (const history of [undefined, hist]) {
+    const res: any = await getOpportunity(act, {solicitation_number: NUMBER, attachment_index: 0}, NOW, history, undefined, bucket);
+    assert.deepEqual([res.notice_id, res.attachment_text.text, shared(res).length], [id(2), "Bid bond required.", 1]);
+  }
+});
+const BUNDLE = {notice_id: id(2), extracted_at: "2026-12-18T12:00:00Z", files: [{filename: "bid.txt", status: "ok", text: "Bid bond required.", chars: 18}], skipped: []};
 
 test("solicitation spellings: ordinary words and numbers keep their one spelling", () => {
   assert.deepEqual(solicitationNumberForms("N0024427Q0019"), ["N0024427Q0019", "N00244-27-Q-0019"]);
