@@ -4,7 +4,7 @@
 
 **The core GovCon research tools that normally sit behind a paid subscription, free, open source, and ready right now at [1102tools.com](https://1102tools.com). No login, no paywall, no tracking.**
 
-- **Free hosted MCP servers:** SAM.gov, USAspending, eCFR, and Acquisition.gov are in the Claude and ChatGPT directories, or run locally. [Grants.gov](#hosted-only-grantsgov) is hosted only and added by its address. GSA CALC+, BLS OEWS, GSA Per Diem, Federal Register, and Regulations.gov still run locally but are no longer supported.
+- **Free hosted MCP servers:** SAM.gov, USAspending, eCFR, and Acquisition.gov are in the Claude and ChatGPT directories, or run locally. [Grants.gov](#hosted-only-grantsgov) is hosted only: install it from the [Claude directory](https://claude.ai/plugins/id/plugin_01Sf91KQCJ2kVrfNyXj7iWZu) or add it by its address. GSA CALC+, BLS OEWS, GSA Per Diem, Federal Register, and Regulations.gov still run locally but are no longer supported.
 - **[SAM.gov Explorer](https://1102tools.com/sam-explorer):** 6 years of history, plus 90 days of active attachments (PDF, DOCX, XLSX, ZIP with OCR), closed Sources Sought, sole-source J&As, and daily silent edits.
 - **[Daily SAM.gov Email Alerts](https://1102tools.com/sam-alerts):** one digest a day for new and updated opportunities matching your filters.
 - **[Prompt Guide (PDF)](https://1102tools.com/downloads/1102tools-prompt-guide.pdf):** ready-to-run capture, pricing, teaming, and FAR workflows.
@@ -38,11 +38,11 @@
 
 ### Hosted only: Grants.gov
 
-Grants.gov is a separate track for people who apply for federal grants. It has no local version and isn't in the Claude or ChatGPT directory, so you add it by its address. No account or API key.
+Grants.gov is a separate track for people who apply for federal grants. It has no local version. Install it from the [Claude directory](https://claude.ai/plugins/id/plugin_01Sf91KQCJ2kVrfNyXj7iWZu), or add it by its address in ChatGPT and other apps. No account or API key.
 
 | MCP | Best for | Who it's for | Address | Hosted |
 |---|---|---|---|---|
-| [Grants.gov](https://1102tools.com/mcp/grants-gov) | Open, forecasted, closed, and archived federal grant opportunities | University research and sponsored-programs offices, nonprofits, and state, local, and tribal governments | `https://grants-gov.1102tools.com/mcp` | [Setup](servers/grants-gov-mcp#hosted-setup-no-key-no-install) (5 tools) |
+| [Grants.gov](https://1102tools.com/mcp/grants-gov) | Open, forecasted, closed, and archived federal grant opportunities | University research and sponsored-programs offices, nonprofits, and state, local, and tribal governments | `https://grants-gov.1102tools.com/mcp` | [Install in Claude](https://claude.ai/plugins/id/plugin_01Sf91KQCJ2kVrfNyXj7iWZu) · [Setup](servers/grants-gov-mcp#hosted-setup-no-key-no-install) (5 tools) |
 
 *Pair it with USAspending: find an open grant here, then see who has won awards from that program by its assistance listing (CFDA) number. [More for universities](https://1102tools.com/universities).*
 
